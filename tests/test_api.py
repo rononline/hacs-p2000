@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import unittest
+import urllib.parse
 from pathlib import Path
 
 
@@ -38,12 +39,19 @@ class FakeResponse:
 class FakeSession:
     def __init__(self, responses):
         self._responses = iter(responses)
+        self.urls = []
 
-    def get(self, *args, **kwargs):
+    def get(self, url=None, *args, **kwargs):
+        self.urls.append(url)
         return next(self._responses)
 
 
 class TestApiFallback(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # De cache is bewust gedeeld over alle config entries, dus hij moet
+        # tussen tests leeg, anders bedient de ene test de volgende.
+        API_MODULE.reset_shared_feed()
+
     async def test_invalid_primary_schema_uses_rss_backup(self):
         rss = """\
 <rss><channel><item>
@@ -68,6 +76,99 @@ class TestApiFallback(unittest.IsolatedAsyncioTestCase):
             result = await api.get_data({})
 
         self.assertEqual("rss", result["source"])
+
+
+class TestSharedFeed(unittest.IsolatedAsyncioTestCase):
+    """Every config entry asks for the same feed, so it is fetched once."""
+
+    FEED = {
+        "meldingen": [
+            {
+                "melding": "Brandweer naar Barendrecht",
+                "tekstmelding": "Brandweer naar Barendrecht",
+                "dienstid": "2",
+                "dienst": "Brandweer",
+                "regio": "Rotterdam-Rijnmond",
+                "plaats": "2991AA  Barendrecht",
+                "prio1": "1",
+                "capcodes": [{"capcode": "0912345"}],
+            }
+        ]
+    }
+
+    def setUp(self):
+        API_MODULE.reset_shared_feed()
+
+    async def test_entries_without_capcodes_share_one_request(self):
+        session = FakeSession([FakeResponse(200, data=self.FEED)])
+        filters = [
+            {"woonplaatsen": ["Barendrecht"], "diensten": ["3", "2", "1"]},
+            {"woonplaatsen": ["Barendrecht"], "diensten": ["2"]},
+            {"woonplaatsen": ["Rotterdam"], "diensten": ["1", "2", "3", "4"]},
+        ]
+
+        results = [
+            await API_MODULE.P2000Api(session).get_data(api_filter)
+            for api_filter in filters
+        ]
+
+        # Eén HTTP-verzoek voor drie entries, en het filteren gebeurt nog
+        # steeds per entry: Rotterdam hoort hier niets te vinden.
+        self.assertEqual(1, len(session.urls))
+        self.assertEqual("Brandweer naar Barendrecht", results[0]["melding"])
+        self.assertEqual("Brandweer naar Barendrecht", results[1]["melding"])
+        self.assertIsNone(results[2])
+
+    async def test_capcode_filter_gets_its_own_request(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, data=self.FEED),
+                FakeResponse(200, data=self.FEED),
+            ]
+        )
+
+        await API_MODULE.P2000Api(session).get_data(
+            {"woonplaatsen": ["Barendrecht"]}
+        )
+        await API_MODULE.P2000Api(session).get_data(
+            {"capcodes": ["0912345"]}
+        )
+
+        # Het capcodefilter werkt serverzijdig en levert een ander venster,
+        # dus dat verzoek mag niet uit de gedeelde cache komen.
+        self.assertEqual(2, len(session.urls))
+        self.assertIn("0912345", urllib.parse.unquote(session.urls[1]))
+        self.assertNotIn("0912345", urllib.parse.unquote(session.urls[0]))
+
+    async def test_one_failure_is_reused_instead_of_repeated(self):
+        class Failing:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, *args, **kwargs):
+                self.calls += 1
+                raise TimeoutError()
+
+        session = Failing()
+
+        for _ in range(3):
+            with self.assertRaises(API_MODULE.P2000CommunicationError):
+                await API_MODULE.P2000Api(session).get_data({})
+
+        # Primair plus RSS: twee pogingen in totaal, niet twee per entry.
+        self.assertEqual(2, session.calls)
+
+    async def test_timeout_is_named_in_the_log(self):
+        class Failing:
+            def get(self, *args, **kwargs):
+                raise TimeoutError()
+
+        with self.assertLogs(level="WARNING") as logs:
+            with self.assertRaises(API_MODULE.P2000CommunicationError):
+                await API_MODULE.P2000Api(Failing()).get_data({})
+
+        # Een timeout heeft een lege str(); zonder het type stond er niets.
+        self.assertIn("TimeoutError", "\n".join(logs.output))
 
 
 class TestJsonParser(unittest.TestCase):

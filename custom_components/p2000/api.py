@@ -1,6 +1,8 @@
+import asyncio
 import json
 import logging
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -35,56 +37,194 @@ class P2000ResponseError(ValueError):
     """Raised when a P2000 data source returns an invalid response."""
 
 
+# De primaire API mag er lang over doen. Op 06-12-2026 gemeten schommelde de
+# responstijd tussen 0,2 en 17 seconden, in slechte periodes structureel boven
+# de tien; met de oude grens van 8 s liep een deel van de pollingen af terwijl
+# de server nog aan het antwoorden was.
+_PRIMARY_TIMEOUT = 20
+_BACKUP_TIMEOUT = 10
+
+# Elke config entry heeft zijn eigen sensor en haalde het pakket apart op: bij
+# vijf entries met SCAN_INTERVAL 30 s zijn dat 600 verzoeken per uur voor vijf
+# keer dezelfde inhoud. De primaire API negeert de filters in de URL namelijk
+# grotendeels -- zonder filter, met `woonplaatsen`+`diensten`, en met
+# `lifeliners` erbij kwamen op 06-12-2026 exact dezelfde dertig meldingen
+# terug -- en de filters worden hieronder lokaal toch allemaal opnieuw
+# toegepast.
+#
+# `capcodes` is de uitzondering: dat filter werkt wél serverzijdig en levert
+# dan een heel ander venster (dertig meldingen tot een week terug, tegen de
+# laatste minuten zonder filter). Zo'n verzoek mag dus niet met de rest op
+# een hoop en krijgt zijn eigen cachesleutel.
+_FEED_TTL = 25
+
+
+def _describe_exception(exc):
+    """Name the exception, because some have nothing to say for themselves.
+
+    `str(asyncio.TimeoutError())` is empty, so a timeout used to log as
+    "Fout bij P2000 API: ." -- the one failure that matters here was also the
+    one that left no trace of its cause.
+    """
+    text = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {text}" if text else name
+
+
+class _SharedFeed:
+    """Hand one upstream fetch to every config entry in the same cycle."""
+
+    def __init__(self, ttl=_FEED_TTL):
+        self._ttl = ttl
+        self._locks = {}
+        self._cache = {}
+        self._failing = set()
+
+    def reset(self):
+        """Drop all shared state, so one test cannot feed the next."""
+        self._locks.clear()
+        self._cache.clear()
+        self._failing.clear()
+
+    def mark_failing(self, key):
+        """Return True on the first failure, so it is logged once per period."""
+        if key in self._failing:
+            return False
+        self._failing.add(key)
+        return True
+
+    def mark_recovered(self, key):
+        """Return True when a key was failing and answers again."""
+        if key not in self._failing:
+            return False
+        self._failing.discard(key)
+        return True
+
+    async def fetch(self, key, fetcher):
+        """Return the shared result for `key`, fetching it at most once."""
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self._cache.get(key)
+            if cached is not None and time.monotonic() - cached[0] < self._ttl:
+                _started, result, error = cached
+                if error is not None:
+                    # Niet elke entry apart dezelfde timeout laten uitzitten:
+                    # één wachttijd volstaat voor alle sensoren samen.
+                    raise error
+                return result
+
+            # De leeftijd loopt vanaf de *start* van het ophalen. Anders zou
+            # een trage ronde van 19 s de volgende ronde uit de cache
+            # bedienen, en die ronde juist nieuwe meldingen moeten opleveren.
+            started = time.monotonic()
+            try:
+                result = await fetcher()
+            except Exception as exc:
+                self._cache[key] = (started, None, exc)
+                raise
+
+            self._cache[key] = (started, result, None)
+            return result
+
+
+_FEED = _SharedFeed()
+
+
+def reset_shared_feed():
+    """Clear the cache that every config entry shares."""
+    _FEED.reset()
+
+
 class P2000Api:
     URL_PRIMARY = "https://beta.alarmeringdroid.nl/api2/find/"
     URL_BACKUP = (
         "https://p2000.brandweer-berkel-enschot.nl/homeassistant/rss.asp"
     )
 
-    def __init__(self, session):
+    def __init__(self, session, feed=None):
         self._session = session
-        self._primary_failed = False
+        self._feed = feed if feed is not None else _FEED
+
+    @staticmethod
+    def _primary_capcodes(api_filter):
+        """The only filter the primary API really applies for us."""
+        return tuple(
+            sorted(str(capcode) for capcode in api_filter.get("capcodes", []))
+        )
 
     async def get_data(self, api_filter):
         if not api_filter:
             api_filter = {}
 
+        capcodes = self._primary_capcodes(api_filter)
+        key = ("primary", capcodes)
+
         try:
-            json_str = json.dumps(api_filter, separators=(",", ":"))
-            url = self.URL_PRIMARY + urllib.parse.quote(json_str, safe="")
+            data = await self._feed.fetch(
+                key, lambda: self._fetch_primary(key, capcodes)
+            )
+        except Exception:
+            # De oorzaak is al één keer gelogd door `_fetch_primary`. De andere
+            # entries krijgen diezelfde fout uit de cache en hebben niets toe
+            # te voegen.
+            data = None
 
-            async with self._session.get(
-                url, allow_redirects=False, timeout=8
-            ) as response:
-                if response.status == 200:
-                    try:
-                        data = await response.json(content_type=None)
-                    except (TypeError, ValueError):
-                        text = await response.text()
-                        data = json.loads(text)
-
-                    if self._primary_failed:
-                        _LOGGER.info("P2000 primaire API hersteld")
-                        self._primary_failed = False
-
-                    # Een bereikbare primaire API zonder match is geen storing.
-                    return self._parse_json_response(data, api_filter)
-
-                if not self._primary_failed:
+        if data is not None:
+            try:
+                # Een bereikbare primaire API zonder match is geen storing.
+                alert = self._parse_json_response(data, api_filter)
+            except Exception as exc:
+                # De envelope is al gecontroleerd, maar onverwachte inhoud in
+                # een los bericht viel vroeger ook terug op de RSS. Dat moet
+                # zo blijven: één raar bericht mag geen sensor laten vallen.
+                if self._feed.mark_failing(("primary-parse", capcodes)):
                     _LOGGER.warning(
-                        "P2000 API fout (status %s). Overschakelen naar backup",
-                        response.status,
+                        "Fout bij het lezen van de P2000-melding: %s. "
+                        "Start backup procedure",
+                        _describe_exception(exc),
                     )
-                    self._primary_failed = True
-
-        except Exception as exc:
-            if not self._primary_failed:
-                _LOGGER.warning(
-                    "Fout bij P2000 API: %s. Start backup procedure", exc
-                )
-                self._primary_failed = True
+            else:
+                self._feed.mark_recovered(("primary-parse", capcodes))
+                return alert
 
         return await self._get_rich_rss_backup(api_filter)
+
+    async def _fetch_primary(self, key, capcodes):
+        """Fetch and check the shared alert list; the filtering is per entry."""
+        request_filter = {"capcodes": list(capcodes)} if capcodes else {}
+        json_str = json.dumps(request_filter, separators=(",", ":"))
+        url = self.URL_PRIMARY + urllib.parse.quote(json_str, safe="")
+
+        try:
+            async with self._session.get(
+                url, allow_redirects=False, timeout=_PRIMARY_TIMEOUT
+            ) as response:
+                if response.status != 200:
+                    raise P2000ResponseError(
+                        f"HTTP-status {response.status}"
+                    )
+
+                try:
+                    data = await response.json(content_type=None)
+                except (TypeError, ValueError):
+                    data = json.loads(await response.text())
+
+            # Een onbruikbaar antwoord is hier al een storing, zodat de
+            # terugval op de RSS niet per entry opnieuw hoeft te ontdekken
+            # dat er niets te parsen valt.
+            self._validate_json_envelope(data)
+        except Exception as exc:
+            if self._feed.mark_failing(key):
+                _LOGGER.warning(
+                    "Fout bij P2000 API: %s. Start backup procedure",
+                    _describe_exception(exc),
+                )
+            raise
+
+        if self._feed.mark_recovered(key):
+            _LOGGER.info("P2000 primaire API hersteld")
+
+        return data
 
     @staticmethod
     def _clean_plaats(plaats):
@@ -243,7 +383,9 @@ class P2000Api:
         )
         return alert
 
-    def _parse_json_response(self, data, api_filter):
+    @staticmethod
+    def _validate_json_envelope(data):
+        """Reject a response that is not a list of alerts."""
         if not isinstance(data, dict):
             raise P2000ResponseError("Primaire API-response is geen object")
 
@@ -252,11 +394,14 @@ class P2000Api:
                 "Primaire API-response bevat geen 'meldingen'"
             )
 
-        meldingen = data["meldingen"]
-        if not isinstance(meldingen, list):
+        if not isinstance(data["meldingen"], list):
             raise P2000ResponseError(
                 "Primaire API-veld 'meldingen' is geen lijst"
             )
+
+    def _parse_json_response(self, data, api_filter):
+        self._validate_json_envelope(data)
+        meldingen = data["meldingen"]
 
         wanted_places = [
             place.lower()
@@ -461,22 +606,29 @@ class P2000Api:
         return None
 
     async def _get_rich_rss_backup(self, api_filter):
+        # Ook de RSS is voor iedere entry identiek; alleen het filteren
+        # eronder verschilt. Juist deze bron wordt aangesproken als de
+        # primaire het laat liggen, dus vijf keer hetzelfde ophalen is dan
+        # het slechtste moment ervoor.
+        content = await self._feed.fetch(("rss",), self._fetch_rss)
+
+        return self._parse_rss_response(content, api_filter)
+
+    async def _fetch_rss(self):
         try:
             async with self._session.get(
-                self.URL_BACKUP, allow_redirects=True, timeout=10
+                self.URL_BACKUP, allow_redirects=True, timeout=_BACKUP_TIMEOUT
             ) as response:
                 if response.status != 200:
                     raise P2000CommunicationError(
                         f"Backup RSS HTTP fout: status {response.status}"
                     )
 
-                return self._parse_rss_response(
-                    await response.text(), api_filter
-                )
+                return await response.text()
 
         except P2000CommunicationError:
             raise
         except Exception as exc:
             raise P2000CommunicationError(
-                f"Fout bij backup RSS: {exc}"
+                f"Fout bij backup RSS: {_describe_exception(exc)}"
             ) from exc
