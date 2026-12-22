@@ -1,19 +1,47 @@
 """The P2000 integration."""
-from homeassistant.config_entries import ConfigEntry
+from __future__ import annotations
+
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-PLATFORMS = ["sensor"]
+from .api import P2000Filter
+from .coordinator import (
+    P2000ConfigEntry,
+    P2000Data,
+    async_acquire_coordinator,
+    async_release_coordinator,
+)
+
+PLATFORMS = [Platform.SENSOR, Platform.EVENT]
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: P2000ConfigEntry) -> bool:
+    p2000_filter = P2000Filter.from_config({**entry.data, **entry.options})
+    coordinator = async_acquire_coordinator(
+        hass, p2000_filter.capcodes, entry.entry_id
+    )
+    entry.runtime_data = P2000Data(coordinator, p2000_filter)
+
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        await async_release_coordinator(hass, coordinator, entry.entry_id)
+        raise
+
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+async def async_unload_entry(hass: HomeAssistant, entry: P2000ConfigEntry) -> bool:
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        await async_release_coordinator(
+            hass, entry.runtime_data.coordinator, entry.entry_id
+        )
+    return unloaded
 
 
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def _async_update_listener(
+    hass: HomeAssistant, entry: P2000ConfigEntry
+) -> None:
     await hass.config_entries.async_reload(entry.entry_id)

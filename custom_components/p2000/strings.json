@@ -16,10 +16,10 @@
           "lifeliners": "Alleen lifeliners"
         },
         "data_description": {
-          "gemeenten": "Komma-gescheiden, bijv. Amsterdam, Utrecht",
+          "gemeenten": "Komma-gescheiden, bijv. Amsterdam, Utrecht. De bron kent geen gemeenten: de naam wordt vergeleken met de woonplaats en gezocht in de meldingstekst, dus noem bij een gemeente met meerdere kernen ook die woonplaatsen.",
           "woonplaatsen": "Komma-gescheiden, bijv. Amstelveen, Diemen",
-          "capcodes": "Komma-gescheiden capcodes",
-          "regios": "Komma-gescheiden regio's"
+          "capcodes": "Komma-gescheiden capcodes; voorloopnullen maken niet uit (0120115 = 120115)",
+          "regios": "Komma-gescheiden. Een deel van de naam volstaat: 'Amsterdam' vindt zowel Amsterdam-Amstelland (brandweer, ambulance) als Eenheid Amsterdam (politie)."
         }
       }
     }
@@ -44,10 +44,23 @@
           "lifeliners": "Alleen lifeliners"
         },
         "data_description": {
-          "gemeenten": "Komma-gescheiden, bijv. Amsterdam, Utrecht",
+          "gemeenten": "Komma-gescheiden, bijv. Amsterdam, Utrecht. De bron kent geen gemeenten: de naam wordt vergeleken met de woonplaats en gezocht in de meldingstekst, dus noem bij een gemeente met meerdere kernen ook die woonplaatsen.",
           "woonplaatsen": "Komma-gescheiden, bijv. Amstelveen, Diemen",
-          "capcodes": "Komma-gescheiden capcodes",
-          "regios": "Komma-gescheiden regio's"
+          "capcodes": "Komma-gescheiden capcodes; voorloopnullen maken niet uit (0120115 = 120115)",
+          "regios": "Komma-gescheiden. Een deel van de naam volstaat: 'Amsterdam' vindt zowel Amsterdam-Amstelland (brandweer, ambulance) als Eenheid Amsterdam (politie)."
+        }
+      }
+    }
+  },
+  "entity": {
+    "event": {
+      "alert": {
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "melding": "Melding"
+            }
+          }
         }
       }
     }

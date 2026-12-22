@@ -16,10 +16,10 @@
           "lifeliners": "Lifeliners only"
         },
         "data_description": {
-          "gemeenten": "Comma-separated, e.g. Amsterdam, Utrecht",
+          "gemeenten": "Comma-separated, e.g. Amsterdam, Utrecht. The source has no municipalities: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well.",
           "woonplaatsen": "Comma-separated, e.g. Amstelveen, Diemen",
-          "capcodes": "Comma-separated capcodes",
-          "regios": "Comma-separated regions"
+          "capcodes": "Comma-separated capcodes; leading zeros do not matter (0120115 = 120115)",
+          "regios": "Comma-separated. Part of the name is enough: 'Amsterdam' finds both Amsterdam-Amstelland (fire, ambulance) and Eenheid Amsterdam (police)."
         }
       }
     }
@@ -44,10 +44,23 @@
           "lifeliners": "Lifeliners only"
         },
         "data_description": {
-          "gemeenten": "Comma-separated, e.g. Amsterdam, Utrecht",
+          "gemeenten": "Comma-separated, e.g. Amsterdam, Utrecht. The source has no municipalities: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well.",
           "woonplaatsen": "Comma-separated, e.g. Amstelveen, Diemen",
-          "capcodes": "Comma-separated capcodes",
-          "regios": "Comma-separated regions"
+          "capcodes": "Comma-separated capcodes; leading zeros do not matter (0120115 = 120115)",
+          "regios": "Comma-separated. Part of the name is enough: 'Amsterdam' finds both Amsterdam-Amstelland (fire, ambulance) and Eenheid Amsterdam (police)."
+        }
+      }
+    }
+  },
+  "entity": {
+    "event": {
+      "alert": {
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "melding": "Alert"
+            }
+          }
         }
       }
     }

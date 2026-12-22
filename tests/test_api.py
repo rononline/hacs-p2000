@@ -1,18 +1,20 @@
-"""Regression tests for the P2000 response parsers."""
-
-import importlib.util
+"""Regression tests for fetching and filtering P2000 alerts."""
 import json
-import unittest
+import logging
 import urllib.parse
-from pathlib import Path
 
+import pytest
 
-API_PATH = (
-    Path(__file__).parents[1] / "custom_components" / "p2000" / "api.py"
+from custom_components.p2000 import api as API
+from custom_components.p2000.api import (
+    P2000Api,
+    P2000CommunicationError,
+    P2000Feed,
+    P2000Filter,
+    P2000ResponseError,
+    alert_fingerprint,
+    find_alert,
 )
-SPEC = importlib.util.spec_from_file_location("p2000_api", API_PATH)
-API_MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(API_MODULE)
 
 
 class FakeResponse:
@@ -40,20 +42,28 @@ class FakeSession:
     def __init__(self, responses):
         self._responses = iter(responses)
         self.urls = []
+        self.timeouts = []
 
-    def get(self, url=None, *args, **kwargs):
+    def get(self, url=None, *args, timeout=None, **kwargs):
         self.urls.append(url)
-        return next(self._responses)
+        self.timeouts.append(timeout)
+        response = next(self._responses)
+        if isinstance(response, BaseException):
+            raise response
+        return response
 
 
-class TestApiFallback(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        # De cache is bewust gedeeld over alle config entries, dus hij moet
-        # tussen tests leeg, anders bedient de ene test de volgende.
-        API_MODULE.reset_shared_feed()
+def primary(data, config):
+    feed = P2000Feed("primary", P2000Api(None)._primary_incidents(data))
+    return find_alert(feed, P2000Filter.from_config(config))
 
-    async def test_invalid_primary_schema_uses_rss_backup(self):
-        rss = """\
+
+def rss(content, config):
+    feed = P2000Feed("rss", API._rss_incidents(content))
+    return find_alert(feed, P2000Filter.from_config(config))
+
+
+RSS_ONE = """\
 <rss><channel><item>
   <title>0102998 - A1 Teststraat Amsterdam</title>
   <code>0102998</code>
@@ -63,236 +73,222 @@ class TestApiFallback(unittest.IsolatedAsyncioTestCase):
   <pubDate>Wed, 24 Jun 2026 13:38:16 +0100</pubDate>
 </item></channel></rss>
 """
-        api = API_MODULE.P2000Api(
-            FakeSession(
-                [
-                    FakeResponse(200, data=[]),
-                    FakeResponse(200, text=rss),
-                ]
-            )
-        )
-
-        with self.assertLogs(level="WARNING"):
-            result = await api.get_data({})
-
-        self.assertEqual("rss", result["source"])
 
 
-class TestSharedFeed(unittest.IsolatedAsyncioTestCase):
-    """Every config entry asks for the same feed, so it is fetched once."""
+# --- ophalen ----------------------------------------------------------------
 
-    FEED = {
+
+async def test_invalid_primary_schema_uses_rss_backup(caplog):
+    session = FakeSession(
+        [FakeResponse(200, data=[]), FakeResponse(200, text=RSS_ONE)]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        feed = await P2000Api(session).fetch_feed()
+
+    assert feed.source == "rss"
+    assert "Start backup procedure" in caplog.text
+
+
+async def test_capcodes_are_sent_to_the_primary_api():
+    session = FakeSession([FakeResponse(200, data={"meldingen": []})])
+
+    await P2000Api(session).fetch_feed(("0912345",))
+
+    # Het capcodefilter werkt serverzijdig en levert een ander venster.
+    assert "0912345" in urllib.parse.unquote(session.urls[0])
+
+
+async def test_requests_use_a_client_timeout():
+    session = FakeSession([FakeResponse(200, data={"meldingen": []})])
+
+    await P2000Api(session).fetch_feed()
+
+    assert session.timeouts[0].total == 20
+
+
+async def test_both_sources_failing_names_both_causes(caplog):
+    session = FakeSession([TimeoutError(), TimeoutError()])
+
+    with pytest.raises(P2000CommunicationError) as err:
+        await P2000Api(session).fetch_feed()
+
+    # Een timeout heeft een lege str(); zonder het type stond er niets.
+    assert "primaire API: TimeoutError" in str(err.value)
+    assert "backup RSS: TimeoutError" in str(err.value)
+    assert "TimeoutError" in caplog.text
+
+
+async def test_primary_failure_is_logged_once_and_recovery_once(caplog):
+    session = FakeSession(
+        [
+            TimeoutError(),
+            FakeResponse(200, text=RSS_ONE),
+            TimeoutError(),
+            FakeResponse(200, text=RSS_ONE),
+            FakeResponse(200, data={"meldingen": []}),
+        ]
+    )
+    api = P2000Api(session)
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            await api.fetch_feed()
+
+    assert caplog.text.count("Fout bij P2000 API") == 1
+    assert caplog.text.count("primaire API hersteld") == 1
+
+
+# --- primaire API -----------------------------------------------------------
+
+
+@pytest.fixture
+def nested():
+    return {
         "meldingen": [
             {
-                "melding": "Brandweer naar Barendrecht",
-                "tekstmelding": "Brandweer naar Barendrecht",
-                "dienstid": "2",
-                "dienst": "Brandweer",
-                "regio": "Rotterdam-Rijnmond",
-                "plaats": "2991AA  Barendrecht",
-                "prio1": "1",
-                "capcodes": [{"capcode": "0912345"}],
+                "id": "100",
+                "melding": "Gezamenlijk incident",
+                "tekstmelding": "Gezamenlijk incident",
+                "dienstid": "1",
+                "dienst": "Politie",
+                "regio": "Eenheid Midden-Nederland",
+                "plaats": "3421BV  Oudewater",
+                "prio1": "0",
+                "capcodes": [{"capcode": "POLITIE"}],
+                "subitems": [
+                    {
+                        "id": "101",
+                        "melding": "Brandweer naar Oudewater",
+                        "tekstmelding": "Brandweer naar Oudewater",
+                        "dienstid": "2",
+                        "dienst": "Brandweer",
+                        "regio": "Utrecht",
+                        "plaats": "3421BV  Oudewater",
+                        "prio1": "1",
+                        "capcodes": [{"capcode": "BRAND"}],
+                        "lat": "52.0",
+                        "lon": "4.0",
+                    },
+                    {
+                        "id": "102",
+                        "melding": "Lifeliner naar Oudewater",
+                        "tekstmelding": "Lifeliner naar Oudewater",
+                        "dienstid": "5",
+                        "dienst": "Lifeliner",
+                        "regio": "Rotterdam-Rijnmond",
+                        "plaats": "3421BV  Oudewater",
+                        "prio1": "1",
+                        "capcodes": [{"capcode": "HELI"}],
+                    },
+                ],
             }
         ]
     }
 
-    def setUp(self):
-        API_MODULE.reset_shared_feed()
 
-    async def test_entries_without_capcodes_share_one_request(self):
-        session = FakeSession([FakeResponse(200, data=self.FEED)])
-        filters = [
-            {"woonplaatsen": ["Barendrecht"], "diensten": ["3", "2", "1"]},
-            {"woonplaatsen": ["Barendrecht"], "diensten": ["2"]},
-            {"woonplaatsen": ["Rotterdam"], "diensten": ["1", "2", "3", "4"]},
-        ]
+def test_returns_the_matching_subitem(nested):
+    result = primary(
+        nested,
+        {
+            "diensten": ["2"],
+            "capcodes": ["BRAND"],
+            "regios": ["Utrecht"],
+            "prio1": 1,
+        },
+    )
 
-        results = [
-            await API_MODULE.P2000Api(session).get_data(api_filter)
-            for api_filter in filters
-        ]
-
-        # Eén HTTP-verzoek voor drie entries, en het filteren gebeurt nog
-        # steeds per entry: Rotterdam hoort hier niets te vinden.
-        self.assertEqual(1, len(session.urls))
-        self.assertEqual("Brandweer naar Barendrecht", results[0]["melding"])
-        self.assertEqual("Brandweer naar Barendrecht", results[1]["melding"])
-        self.assertIsNone(results[2])
-
-    async def test_capcode_filter_gets_its_own_request(self):
-        session = FakeSession(
-            [
-                FakeResponse(200, data=self.FEED),
-                FakeResponse(200, data=self.FEED),
-            ]
-        )
-
-        await API_MODULE.P2000Api(session).get_data(
-            {"woonplaatsen": ["Barendrecht"]}
-        )
-        await API_MODULE.P2000Api(session).get_data(
-            {"capcodes": ["0912345"]}
-        )
-
-        # Het capcodefilter werkt serverzijdig en levert een ander venster,
-        # dus dat verzoek mag niet uit de gedeelde cache komen.
-        self.assertEqual(2, len(session.urls))
-        self.assertIn("0912345", urllib.parse.unquote(session.urls[1]))
-        self.assertNotIn("0912345", urllib.parse.unquote(session.urls[0]))
-
-    async def test_one_failure_is_reused_instead_of_repeated(self):
-        class Failing:
-            def __init__(self):
-                self.calls = 0
-
-            def get(self, *args, **kwargs):
-                self.calls += 1
-                raise TimeoutError()
-
-        session = Failing()
-
-        for _ in range(3):
-            with self.assertRaises(API_MODULE.P2000CommunicationError):
-                await API_MODULE.P2000Api(session).get_data({})
-
-        # Primair plus RSS: twee pogingen in totaal, niet twee per entry.
-        self.assertEqual(2, session.calls)
-
-    async def test_timeout_is_named_in_the_log(self):
-        class Failing:
-            def get(self, *args, **kwargs):
-                raise TimeoutError()
-
-        with self.assertLogs(level="WARNING") as logs:
-            with self.assertRaises(API_MODULE.P2000CommunicationError):
-                await API_MODULE.P2000Api(Failing()).get_data({})
-
-        # Een timeout heeft een lege str(); zonder het type stond er niets.
-        self.assertIn("TimeoutError", "\n".join(logs.output))
+    assert result["dienst"] == "Brandweer"
+    assert result["melding"] == "Brandweer naar Oudewater"
+    assert result["plaats"] == "Oudewater"
+    assert result["capcode"] == "BRAND"
+    assert result["latitude"] == 52.0
+    assert result["source"] == "primary"
+    assert "subitems" not in result
 
 
-class TestJsonParser(unittest.TestCase):
-    def setUp(self):
-        self.api = API_MODULE.P2000Api(None)
-        self.data = {
-            "meldingen": [
-                {
-                    "melding": "Gezamenlijk incident",
-                    "tekstmelding": "Gezamenlijk incident",
-                    "dienstid": "1",
-                    "dienst": "Politie",
-                    "regio": "Eenheid Midden-Nederland",
-                    "plaats": "3421BV  Oudewater",
-                    "prio1": "0",
-                    "capcodes": [{"capcode": "POLITIE"}],
-                    "subitems": [
-                        {
-                            "melding": "Brandweer naar Oudewater",
-                            "tekstmelding": "Brandweer naar Oudewater",
-                            "dienstid": "2",
-                            "dienst": "Brandweer",
-                            "regio": "Utrecht",
-                            "plaats": "3421BV  Oudewater",
-                            "prio1": "1",
-                            "capcodes": [{"capcode": "BRAND"}],
-                            "lat": "52.0",
-                            "lon": "4.0",
-                        },
-                        {
-                            "melding": "Lifeliner naar Oudewater",
-                            "tekstmelding": "Lifeliner naar Oudewater",
-                            "dienstid": "5",
-                            "dienst": "Lifeliner",
-                            "regio": "Rotterdam-Rijnmond",
-                            "plaats": "3421BV  Oudewater",
-                            "prio1": "1",
-                            "capcodes": [{"capcode": "HELI"}],
-                        },
-                    ],
-                }
-            ]
-        }
+def test_does_not_mix_filters_between_subitems(nested):
+    assert primary(nested, {"diensten": ["2"], "capcodes": ["HELI"]}) is None
 
-    def test_returns_the_matching_subitem(self):
-        result = self.api._parse_json_response(
-            self.data,
+
+def test_lifeliner_filter_uses_service_id(nested):
+    result = primary(nested, {"lifeliners": 1})
+
+    assert result["dienst"] == "Lifeliner"
+    assert result["capcode"] == "HELI"
+
+
+def test_lifeliner_is_part_of_ambulance_service(nested):
+    result = primary(nested, {"lifeliners": 1, "diensten": ["3"]})
+
+    assert result["dienst"] == "Lifeliner"
+
+
+def test_config_entry_text_is_parsed_like_lists(nested):
+    result = primary(
+        nested, {"woonplaatsen": " Gouda , oudewater,", "diensten": ["2"]}
+    )
+
+    assert result["dienst"] == "Brandweer"
+
+
+def test_invalid_primary_payload_is_rejected():
+    api = P2000Api(None)
+    with pytest.raises(P2000ResponseError):
+        api._primary_incidents([])
+    with pytest.raises(P2000ResponseError):
+        api._primary_incidents({"meldingen": "invalid"})
+
+
+def test_empty_primary_feed_is_a_valid_response():
+    assert primary({"meldingen": []}, {}) is None
+
+
+def test_place_filter_does_not_match_inside_another_word():
+    data = {
+        "meldingen": [
             {
-                "diensten": ["2"],
-                "capcodes": ["BRAND"],
-                "regios": ["Utrecht"],
-                "prio1": 1,
-            },
-        )
+                "melding": "Melding aan de Edeseweg",
+                "dienstid": "2",
+                "dienst": "Brandweer",
+                "regio": "Gelderland",
+                "plaats": "Wageningen",
+                "prio1": "1",
+                "capcodes": [],
+            }
+        ]
+    }
 
-        self.assertEqual("Brandweer", result["dienst"])
-        self.assertEqual("Brandweer naar Oudewater", result["melding"])
-        self.assertEqual("Oudewater", result["plaats"])
-        self.assertEqual("BRAND", result["capcode"])
-        self.assertEqual(52.0, result["latitude"])
-        self.assertEqual("primary", result["source"])
+    assert primary(data, {"woonplaatsen": ["Ede"]}) is None
 
-    def test_does_not_mix_filters_between_subitems(self):
-        result = self.api._parse_json_response(
-            self.data,
-            {"diensten": ["2"], "capcodes": ["HELI"]},
-        )
 
-        self.assertIsNone(result)
+def test_exact_primary_place_still_matches(nested):
+    assert primary(nested, {"woonplaatsen": ["Oudewater"]}) is not None
 
-    def test_lifeliner_filter_uses_service_id(self):
-        result = self.api._parse_json_response(
-            self.data, {"lifeliners": 1}
-        )
 
-        self.assertEqual("Lifeliner", result["dienst"])
-        self.assertEqual("HELI", result["capcode"])
+def test_region_matches_part_of_the_name():
+    data = {
+        "meldingen": [
+            {
+                "id": "1",
+                "melding": "Politie",
+                "dienstid": "1",
+                "dienst": "Politie",
+                "regio": "Eenheid Amsterdam",
+                "plaats": "Amsterdam",
+                "prio1": "1",
+                "capcodes": [],
+            }
+        ]
+    }
 
-    def test_lifeliner_is_part_of_ambulance_service(self):
-        result = self.api._parse_json_response(
-            self.data, {"lifeliners": 1, "diensten": ["3"]}
-        )
+    assert primary(data, {"regios": "amsterdam"}) is not None
+    assert primary(data, {"regios": "Rotterdam"}) is None
 
-        self.assertEqual("Lifeliner", result["dienst"])
 
-    def test_invalid_primary_payload_is_ignored(self):
-        with self.assertRaises(API_MODULE.P2000ResponseError):
-            self.api._parse_json_response([], {})
-        with self.assertRaises(API_MODULE.P2000ResponseError):
-            self.api._parse_json_response({"meldingen": "invalid"}, {})
-
-    def test_empty_primary_feed_is_a_valid_response(self):
-        self.assertIsNone(
-            self.api._parse_json_response({"meldingen": []}, {})
-        )
-
-    def test_place_filter_does_not_match_inside_another_word(self):
-        data = {
-            "meldingen": [
-                {
-                    "melding": "Melding aan de Edeseweg",
-                    "dienstid": "2",
-                    "dienst": "Brandweer",
-                    "regio": "Gelderland",
-                    "plaats": "Wageningen",
-                    "prio1": "1",
-                    "capcodes": [],
-                }
-            ]
-        }
-
-        self.assertIsNone(
-            self.api._parse_json_response(data, {"woonplaatsen": ["Ede"]})
-        )
-
-    def test_exact_primary_place_still_matches(self):
-        result = self.api._parse_json_response(
-            self.data, {"woonplaatsen": ["Oudewater"]}
-        )
-
-        self.assertIsNotNone(result)
-
-    def test_primary_date_time_and_coordinates_are_normalized(self):
-        melding = {
+def test_primary_date_time_and_coordinates_are_normalized():
+    result = API._normalize_primary_alert(
+        {
             "melding": "Testmelding",
             "tekstmelding": "Testmelding",
             "dienstid": "2",
@@ -304,56 +300,182 @@ class TestJsonParser(unittest.TestCase):
             "prio1": "1",
             "capcodes": [],
         }
+    )
 
-        result = self.api._normalize_json_alert(melding)
-
-        self.assertRegex(result["datum"], r"^\d{4}-06-24$")
-        self.assertRegex(
-            result["tijd"],
-            r"^\d{4}-06-24T13:22:00[+-]\d{2}:\d{2}$",
-        )
-        self.assertEqual(52.123, result["latitude"])
-        self.assertEqual(4.456, result["longitude"])
-
-    def test_leap_day_is_normalized(self):
-        date, timestamp = self.api._primary_datetime("29-02", "12:34")
-
-        self.assertRegex(date, r"^\d{4}-02-29$")
-        self.assertIn("T12:34:00", timestamp)
-
-    def test_newest_incident_wins_over_older_concrete_service(self):
-        data = {
-            "meldingen": [
-                {
-                    "melding": "Nieuwste generieke melding",
-                    "dienstid": "2",
-                    "dienst": "Gereserveerd",
-                    "regio": "Utrecht",
-                    "plaats": "Utrecht",
-                    "prio1": "1",
-                    "capcodes": [],
-                },
-                {
-                    "melding": "Oudere concrete melding",
-                    "dienstid": "2",
-                    "dienst": "Brandweer",
-                    "regio": "Utrecht",
-                    "plaats": "Utrecht",
-                    "prio1": "1",
-                    "capcodes": [],
-                },
-            ]
-        }
-
-        result = self.api._parse_json_response(data, {"diensten": ["2"]})
-
-        self.assertEqual("Nieuwste generieke melding", result["melding"])
+    assert result["datum"].endswith("-06-24")
+    assert "-06-24T13:22:00" in result["tijd"]
+    assert result["latitude"] == 52.123
+    assert result["longitude"] == 4.456
 
 
-class TestRssParser(unittest.TestCase):
-    def setUp(self):
-        self.api = API_MODULE.P2000Api(None)
-        self.rss = """\
+def test_leap_day_is_normalized():
+    alert_date, timestamp = API._primary_datetime("29-02", "12:34")
+
+    assert alert_date.endswith("-02-29")
+    assert "T12:34:00" in timestamp
+
+
+def test_newest_incident_wins_over_older_concrete_service():
+    data = {
+        "meldingen": [
+            {
+                "melding": "Nieuwste generieke melding",
+                "dienstid": "2",
+                "dienst": "Gereserveerd",
+                "regio": "Utrecht",
+                "plaats": "Utrecht",
+                "prio1": "1",
+                "capcodes": [],
+            },
+            {
+                "melding": "Oudere concrete melding",
+                "dienstid": "2",
+                "dienst": "Brandweer",
+                "regio": "Utrecht",
+                "plaats": "Utrecht",
+                "prio1": "1",
+                "capcodes": [],
+            },
+        ]
+    }
+
+    result = primary(data, {"diensten": ["2"]})
+
+    assert result["melding"] == "Nieuwste generieke melding"
+
+
+# --- zoals de live feed het werkelijk levert (22-12-2026) --------------------
+
+LIVE_FEED = {
+    "high_id": 26539747,
+    "meldingen": [
+        {
+            "id": -1,
+            "melding": "App Update",
+            "tekstmelding": "AlarmeringDroid 2.5 nu in play store verkrijgbaar!",
+            "dienstid": 1,
+            "regioid": 0,
+            "dienst": "AlarmeringDroid",
+            "regio": "Nederland",
+            "plaats": "",
+            "datum": "2026-12-15",
+            "tijd": "09:00",
+            "lat": None,
+            "lon": None,
+            "prio1": 1,
+            "capcodes": [0],
+            "capstring": " 20261215: AlarmeringDroid",
+            "details": "Type: Nieuwe Versie!",
+        },
+        {
+            "id": "26539747",
+            "melding": "A1 13115 Koningin Wilhelminaplein 1062 Amsterdam 125618",
+            "tekstmelding": "Ambulance met spoed naar Koningin Wilhelminaplein, Amsterdam",
+            "dienstid": "3",
+            "regioid": "1",
+            "dienst": "Ambulance",
+            "regio": "Amsterdam-Amstelland",
+            "plaats": "1062HG  Amsterdam",
+            "datum": "22-12",
+            "tijd": "15:10",
+            "lat": "52.35498",
+            "lon": "4.84102",
+            "prio1": "1",
+            "capcodes": [
+                {"capcode": "120115", "omschrijving": "Ambulance-13-115 GGD Amsterdam"},
+                {"capcode": "120999", "omschrijving": "Lichtkrant / Amsterdam"},
+            ],
+        },
+        {
+            "id": "26539331",
+            "melding": "B2 AMBU 17203 Dr. Molewaterplein 3015GD Rotterdam",
+            "tekstmelding": "Ambulance met gepaste spoed naar Dr. Molewaterplein, Rotterdam",
+            "dienstid": "3",
+            "dienst": "Ambulance",
+            "regio": "Rotterdam-Rijnmond",
+            "plaats": "3015GD  Rotterdam",
+            "datum": "22-12",
+            "tijd": "13:45 - 13:59",
+            "lat": "0.00000",
+            "lon": "0.00000",
+            "prio1": "0",
+            "capcodes": [{"capcode": "1420102", "omschrijving": "Ambulance 17-411"}],
+        },
+    ],
+}
+
+
+def test_app_announcement_is_not_an_alert():
+    # Vroeger liet dit bericht de verwerking crashen, zodat de sensor zonder
+    # filter (of met politie) altijd op de RSS terugviel.
+    result = primary(LIVE_FEED, {})
+
+    assert result["id"] == "26539747"
+    assert result["source"] == "primary"
+
+
+def test_police_filter_skips_announcement():
+    assert primary(LIVE_FEED, {"diensten": ["1"]}) is None
+
+
+def test_iso_date_from_the_feed_is_accepted():
+    alert_date, timestamp = API._primary_datetime("2026-12-15", "09:00")
+
+    assert alert_date == "2026-12-15"
+    assert timestamp.startswith("2026-12-15T09:00:00")
+
+
+def test_zero_coordinates_mean_unknown():
+    result = primary(LIVE_FEED, {"woonplaatsen": ["Rotterdam"]})
+
+    assert result["latitude"] is None
+    assert result["longitude"] is None
+
+
+def test_capcodes_match_with_or_without_leading_zero():
+    result = primary(LIVE_FEED, {"capcodes": "0120115"})
+
+    assert result["id"] == "26539747"
+
+
+def test_bare_capcode_numbers_are_normalized():
+    assert API._capcode_entries([0, 1234, {"capcode": "0102998"}]) == [
+        {"capcode": "1234", "omschrijving": None},
+        {"capcode": "0102998", "omschrijving": None},
+    ]
+
+
+def test_one_unreadable_item_does_not_drop_the_feed(caplog, monkeypatch):
+    data = {"meldingen": [{"id": "9", "melding": "Kapot"}] + LIVE_FEED["meldingen"]}
+    original = API._normalize_primary_alert
+
+    def flaky(melding):
+        if melding.get("id") == "9":
+            raise TypeError("onverwacht")
+        return original(melding)
+
+    monkeypatch.setattr(API, "_normalize_primary_alert", flaky)
+    api = P2000Api(None)
+
+    with caplog.at_level(logging.WARNING):
+        first = api._primary_incidents(data)
+        api._primary_incidents(data)
+
+    assert len(first) == 2
+    # Eén keer per reeks, niet bij elke polling.
+    assert caplog.text.count("overgeslagen") == 1
+
+
+def test_fingerprint_tells_repeats_with_the_same_text_apart():
+    one = {"source": "primary", "id": "1", "tekstmelding": "A2 Weesp"}
+    two = {"source": "primary", "id": "2", "tekstmelding": "A2 Weesp"}
+
+    assert alert_fingerprint(one) != alert_fingerprint(two)
+
+
+# --- backup RSS -------------------------------------------------------------
+
+RSS = """\
 <rss>
   <channel>
     <item>
@@ -388,61 +510,54 @@ class TestRssParser(unittest.TestCase):
 </rss>
 """
 
-    def test_recognizes_prio_word_and_groups_duplicate_items(self):
-        result = self.api._parse_rss_response(
-            self.rss, {"prio1": 1, "diensten": ["2"]}
-        )
 
-        self.assertEqual("Brandweerdiensten", result["dienst"])
-        self.assertEqual("1", result["prio"])
-        self.assertEqual("2026-06-24", result["datum"])
-        self.assertEqual(52.3, result["latitude"])
-        self.assertEqual(
-            "2026-06-24T13:38:16+01:00", result["tijd"]
-        )
-        self.assertEqual(
-            {"2029577", "0102998"},
-            {entry["capcode"] for entry in result["capcodes"]},
-        )
-        self.assertEqual("rss", result["source"])
+def test_recognizes_prio_word_and_groups_duplicate_items():
+    result = rss(RSS, {"prio1": 1, "diensten": ["2"]})
 
-    def test_capcode_filter_matches_grouped_incident(self):
-        result = self.api._parse_rss_response(
-            self.rss, {"capcodes": ["2029577"]}
-        )
-
-        self.assertEqual("Brandweerdiensten", result["dienst"])
-        self.assertEqual(52.3, result["latitude"])
-
-    def test_lifeliner_filter(self):
-        result = self.api._parse_rss_response(
-            self.rss, {"lifeliners": 1, "diensten": ["3"]}
-        )
-
-        self.assertEqual("A1 Lifeliner naar Gouda", result["melding"])
-        self.assertEqual("1", result["prio"])
-
-    def test_invalid_xml_raises_communication_error(self):
-        with self.assertRaises(API_MODULE.P2000CommunicationError):
-            self.api._parse_rss_response("<rss>", {})
-
-    def test_prio_filter_rejects_unknown_letter_one_codes(self):
-        rss = self.rss.replace(
-            "Prio 1 Incidentstraat Amsterdam",
-            "B1 Incidentstraat Amsterdam",
-        )
-
-        result = self.api._parse_rss_response(rss, {"prio1": 1})
-
-        self.assertEqual("A1 Lifeliner naar Gouda", result["melding"])
-
-    def test_rss_place_filter_does_not_match_inside_another_word(self):
-        result = self.api._parse_rss_response(
-            self.rss, {"woonplaatsen": ["Dam"]}
-        )
-
-        self.assertIsNone(result)
+    assert result["dienst"] == "Brandweerdiensten"
+    assert result["prio"] == "1"
+    assert result["datum"] == "2026-06-24"
+    assert result["latitude"] == 52.3
+    assert result["tijd"] == "2026-06-24T13:38:16+01:00"
+    assert {entry["capcode"] for entry in result["capcodes"]} == {
+        "2029577",
+        "0102998",
+    }
+    assert result["source"] == "rss"
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_capcode_filter_matches_grouped_incident():
+    result = rss(RSS, {"capcodes": ["2029577"]})
+
+    assert result["dienst"] == "Brandweerdiensten"
+    assert result["latitude"] == 52.3
+
+
+def test_rss_capcode_without_leading_zero_matches():
+    assert rss(RSS, {"capcodes": "102998"})["dienst"] == "Brandweerdiensten"
+
+
+def test_lifeliner_filter():
+    result = rss(RSS, {"lifeliners": 1, "diensten": ["3"]})
+
+    assert result["melding"] == "A1 Lifeliner naar Gouda"
+    assert result["prio"] == "1"
+
+
+def test_invalid_xml_raises_communication_error():
+    with pytest.raises(P2000CommunicationError):
+        API._rss_incidents("<rss>")
+
+
+def test_prio_filter_rejects_unknown_letter_one_codes():
+    changed = RSS.replace(
+        "Prio 1 Incidentstraat Amsterdam", "B1 Incidentstraat Amsterdam"
+    )
+
+    result = rss(changed, {"prio1": 1})
+
+    assert result["melding"] == "A1 Lifeliner naar Gouda"
+
+
+def test_rss_place_filter_does_not_match_inside_another_word():
+    assert rss(RSS, {"woonplaatsen": ["Dam"]}) is None

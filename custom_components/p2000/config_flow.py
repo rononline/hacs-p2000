@@ -74,6 +74,10 @@ class P2000FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
 class P2000OptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(self, user_input=None):
         if user_input is not None:
+            # Bewust niet `async_create_entry(data=user_input)`: dan kan de
+            # titel niet mee veranderen, en een losse titelwijziging erna
+            # zou de update-listener een tweede keer laten herladen. Eén
+            # update met titel en opties samen geeft precies één reload.
             self.hass.config_entries.async_update_entry(
                 self.config_entry,
                 title=user_input.get(CONF_NAME, self.config_entry.title),

@@ -7,6 +7,7 @@ Monitor Dutch P2000 emergency pager messages (fire, police, ambulance, coastguar
 ## Features
 
 - Real-time P2000 alerts as a sensor entity
+- An event entity that fires once for every new matching alert
 - Filter by municipality, city/village, capcode, region, and emergency service
 - Priority 1 only and lifeliner options
 - Automatic fallback to backup RSS feed if the primary API is unavailable
@@ -35,10 +36,10 @@ Go to **Settings → Devices & Services → Add Integration** and search for **P
 |---|---|
 | Name | Sensor name (used as entity ID) |
 | Icon | MDI icon, e.g. `mdi:fire-truck` |
-| Municipalities | Comma-separated gemeente names, e.g. `Amsterdam, Utrecht` |
+| Municipalities | Comma-separated gemeente names, e.g. `Amsterdam, Utrecht`. The source has no municipality field: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well |
 | Cities / villages | Comma-separated woonplaatsen, e.g. `Amstelveen, Diemen` |
-| Capcodes | Comma-separated capcodes to monitor |
-| Regions | Comma-separated regio names |
+| Capcodes | Comma-separated capcodes to monitor; leading zeros do not matter (`0120115` = `120115`) |
+| Regions | Comma-separated regio names. Part of the name is enough: `Amsterdam` matches both `Amsterdam-Amstelland` (fire, ambulance) and `Eenheid Amsterdam` (police) |
 | Emergency services | Select one or more: Politie, Brandweer, Ambulance, Kustwacht |
 | Priority 1 only | Only show prio 1 alerts |
 | Lifeliners | Show lifeliners only (excludes all other services) |
@@ -69,28 +70,62 @@ known state during temporary source outages. The following attributes are availa
 The core attributes above use the same format for both data sources. The
 primary API may provide additional source-specific attributes.
 
+## Event entity
+
+Every config entry also gets an event entity, e.g. `event.p2000_melding`. It
+fires an event of type `melding` for every new matching alert, with the same
+attributes as the sensor. Use it to trigger automations: the sensor's state
+does not change when a new alert has exactly the same text as the previous
+one, but the event still fires.
+
+The event does not fire for:
+
+- the first alert seen after a restart or after changing the filters (that is
+  usually an old alert);
+- the first alert after switching between the primary API and the RSS backup
+  (both describe the same alert differently, so it would fire twice);
+- an alert it has already fired for.
+
+Alerts that arrive while Home Assistant is restarting are therefore not
+reported afterwards.
+
 ## Example automation
 
 ```yaml
 automation:
   - alias: "Notify on fire truck near me"
-    trigger:
-      - platform: state
-        entity_id: sensor.p2000
-    condition:
+    triggers:
+      - trigger: state
+        entity_id: event.p2000_melding
+        not_from: unavailable
+    conditions:
       - condition: template
-        value_template: "{{ 'Brandweer' in state_attr('sensor.p2000', 'dienst') }}"
-    action:
-      - service: notify.mobile_app
+        value_template: "{{ 'Brandweer' in trigger.to_state.attributes.dienst }}"
+    actions:
+      - action: notify.mobile_app
         data:
           title: "P2000 Brandweer"
-          message: "{{ states('sensor.p2000') }}"
+          message: "{{ trigger.to_state.attributes.tekstmelding }}"
 ```
+
+The `capcodes`, `capstring` and `details` attributes are not stored in the
+recorder database, to keep it small; they are available in automations.
 
 ## Data sources
 
 - **Primary**: [AlarmeringDroid API](https://beta.alarmeringdroid.nl)
 - **Backup**: RSS feed via brandweer-berkel-enschot.nl
+
+All config entries share one fetch every 30 seconds; only entries with
+capcodes get their own, because the primary API applies that filter
+server-side.
+
+## Development
+
+```sh
+uv venv -p 3.13 && uv pip install -r requirements_test.txt
+.venv/bin/python -m pytest
+```
 
 ## Credits
 

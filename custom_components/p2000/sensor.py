@@ -1,138 +1,87 @@
+"""The latest matching P2000 alert as a sensor."""
+from __future__ import annotations
+
 import logging
-from datetime import timedelta
 
 from homeassistant.components.sensor import SensorEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import (
-    CONF_ICON,
-    CONF_NAME,
-    STATE_UNAVAILABLE,
-    STATE_UNKNOWN,
-)
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .api import P2000Api, P2000CommunicationError
-from .const import (
-    CONF_CAPCODES,
-    CONF_DIENSTEN,
-    CONF_GEMEENTEN,
-    CONF_LIFE,
-    CONF_PRIO1,
-    CONF_REGIOS,
-    CONF_WOONPLAATSEN,
-    DEFAULT_ICON,
-    DEFAULT_NAME,
-)
+from .api import P2000Feed, find_alert
+from .coordinator import P2000ConfigEntry
+from .entity import P2000Entity
 
 _LOGGER = logging.getLogger(__name__)
-SCAN_INTERVAL = timedelta(seconds=30)
 _MAX_STATE_LENGTH = 255
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: P2000ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    config = {**entry.data, **entry.options}
-    name = config.get(CONF_NAME, DEFAULT_NAME)
-    icon = config.get(CONF_ICON) or DEFAULT_ICON
-
-    api_filter = {}
-    for prop in [CONF_GEMEENTEN, CONF_WOONPLAATSEN, CONF_CAPCODES, CONF_REGIOS]:
-        raw = config.get(prop, "")
-        if raw:
-            parsed = [v.strip() for v in raw.split(",") if v.strip()]
-            if parsed:
-                api_filter[prop] = parsed
-
-    if config.get(CONF_DIENSTEN):
-        api_filter[CONF_DIENSTEN] = config[CONF_DIENSTEN]
-
-    for prop in [CONF_PRIO1, CONF_LIFE]:
-        if config.get(prop):
-            api_filter[prop] = 1
-
-    session = async_get_clientsession(hass)
-    api = P2000Api(session)
-
-    async_add_entities(
-        [P2000Sensor(api, name, icon, api_filter, entry.entry_id)],
-        update_before_add=True,
-    )
+    # Geen update_before_add: de coordinator haalt op de achtergrond op, en
+    # tot die tijd toont de sensor zijn laatst bekende melding.
+    async_add_entities([P2000Sensor(entry)])
 
 
-class P2000Sensor(RestoreEntity, SensorEntity):
-    def __init__(self, api, name, icon, api_filter, entry_id):
-        self._api = api
-        self._api_filter = api_filter
-        self._attr_icon = icon
+class P2000Sensor(P2000Entity, RestoreEntity, SensorEntity):
+    def __init__(self, entry: P2000ConfigEntry) -> None:
+        super().__init__(entry)
+        self._attr_name = self._base_name
+        self._attr_unique_id = f"p2000_{entry.entry_id}"
         self._attr_native_value = None
-        self._attr_name = name
-        self._attr_unique_id = f"p2000_{entry_id}"
-        self._attr_available = True
         self._attr_extra_state_attributes = {}
-        self._communication_failed = False
-        self._attr_device_info = {
-            "identifiers": {("p2000", entry_id)},
-            "name": name,
-            "manufacturer": "AlarmeringDroid",
-            "model": "P2000 Sensor",
-        }
 
     async def async_added_to_hass(self) -> None:
         """Restore the latest alert after a restart or config reload."""
         await super().async_added_to_hass()
 
-        if self._attr_native_value is not None:
-            return
-
         last_state = await self.async_get_last_state()
-        if (
-            last_state is None
-            or last_state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE)
+        if last_state is not None and last_state.state not in (
+            STATE_UNKNOWN,
+            STATE_UNAVAILABLE,
         ):
+            self._attr_native_value = last_state.state
+            self._attr_extra_state_attributes = {
+                key: value
+                for key, value in last_state.attributes.items()
+                if key not in ("friendly_name", "icon")
+            }
+
+        # Een coordinator die al door een andere entry gedeeld wordt, heeft
+        # misschien al een verse feed: dan die gebruiken.
+        if self.coordinator.data is not None:
+            self._apply(self.coordinator.data)
+
+    @property
+    def available(self) -> bool:
+        # Een tijdelijke storing mag de laatst ontvangen melding niet
+        # vervangen door unavailable; zonder melding is er niets te tonen.
+        return (
+            self.coordinator.last_update_success
+            or self._attr_native_value is not None
+        )
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if self.coordinator.last_update_success and self.coordinator.data:
+            self._apply(self.coordinator.data)
+        self.async_write_ha_state()
+
+    def _apply(self, feed: P2000Feed) -> None:
+        alert = find_alert(feed, self._filter)
+        if alert is None:
+            # Een bereikbare bron zonder match is geen storing: de laatste
+            # melding blijft staan.
             return
 
-        self._attr_native_value = last_state.state
-        self._attr_extra_state_attributes = {
-            key: value
-            for key, value in last_state.attributes.items()
-            if key not in ("friendly_name", "icon")
-        }
-        self._attr_available = True
-
-    async def async_update(self):
-        try:
-            data = await self._api.get_data(self._api_filter)
-        except P2000CommunicationError as exc:
-            if self._attr_native_value is None:
-                self._attr_available = False
-            else:
-                # Een tijdelijke storing mag de laatst ontvangen melding niet
-                # vervangen door unavailable.
-                self._attr_available = True
-
-            if not self._communication_failed:
-                _LOGGER.warning("P2000 niet bereikbaar: %s", exc)
-                self._communication_failed = True
+        text = alert.get("tekstmelding") or alert.get("melding")
+        if not text:
+            _LOGGER.debug("P2000-melding zonder tekst overgeslagen: %s", alert)
             return
 
-        if self._communication_failed:
-            _LOGGER.info("P2000 verbinding hersteld")
-            self._communication_failed = False
-        self._attr_available = True
-
-        if not data:
-            return
-
-        tekst = data.get("tekstmelding") or data.get("melding")
-        if not tekst:
-            _LOGGER.warning("P2000: data ontvangen maar geen meldingstekst, update overgeslagen.")
-            return
-
-        self._attr_extra_state_attributes = data
-        self._attr_native_value = tekst[:_MAX_STATE_LENGTH]
+        self._attr_extra_state_attributes = alert
+        self._attr_native_value = text[:_MAX_STATE_LENGTH]
