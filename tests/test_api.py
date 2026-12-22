@@ -107,8 +107,8 @@ async def test_requests_use_a_client_timeout():
     assert session.timeouts[0].total == 20
 
 
-async def test_both_sources_failing_names_both_causes(caplog):
-    session = FakeSession([TimeoutError(), TimeoutError()])
+async def test_all_sources_failing_names_every_cause(caplog):
+    session = FakeSession([TimeoutError(), TimeoutError(), TimeoutError()])
 
     with pytest.raises(P2000CommunicationError) as err:
         await P2000Api(session).fetch_feed()
@@ -116,27 +116,75 @@ async def test_both_sources_failing_names_both_causes(caplog):
     # Een timeout heeft een lege str(); zonder het type stond er niets.
     assert "primaire API: TimeoutError" in str(err.value)
     assert "backup RSS: TimeoutError" in str(err.value)
+    assert "alarmeringen.nl: TimeoutError" in str(err.value)
     assert "TimeoutError" in caplog.text
 
 
-async def test_primary_failure_is_logged_once_and_recovery_once(caplog):
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+async def test_primary_waits_after_a_failure_and_logs_once(caplog):
+    clock = Clock()
+    session = FakeSession(
+        [
+            TimeoutError(),
+            FakeResponse(200, text=RSS_ONE),
+            # Binnen de wachttijd: meteen de RSS, geen 20 s op de primaire.
+            FakeResponse(200, text=RSS_ONE),
+            FakeResponse(200, data={"meldingen": []}),
+        ]
+    )
+    api = P2000Api(session, clock=clock)
+
+    with caplog.at_level(logging.INFO):
+        assert (await api.fetch_feed()).source == "rss"
+        clock.now += 60
+        assert (await api.fetch_feed()).source == "rss"
+        assert api.status()["primary_retry_in"] == API.PRIMARY_RETRY_DELAY - 60
+        clock.now += API.PRIMARY_RETRY_DELAY
+        assert (await api.fetch_feed()).source == "primary"
+
+    assert session.urls[2] == P2000Api.URL_BACKUP
+    assert caplog.text.count("Fout bij P2000 API") == 1
+    assert caplog.text.count("primaire API hersteld") == 1
+
+
+async def test_waiting_primary_is_still_tried_when_every_backup_fails():
+    clock = Clock()
     session = FakeSession(
         [
             TimeoutError(),
             FakeResponse(200, text=RSS_ONE),
             TimeoutError(),
-            FakeResponse(200, text=RSS_ONE),
+            TimeoutError(),
             FakeResponse(200, data={"meldingen": []}),
         ]
     )
-    api = P2000Api(session)
+    api = P2000Api(session, clock=clock)
 
-    with caplog.at_level(logging.INFO):
-        for _ in range(3):
-            await api.fetch_feed()
+    await api.fetch_feed()
+    clock.now += 30
+    feed = await api.fetch_feed()
 
-    assert caplog.text.count("Fout bij P2000 API") == 1
-    assert caplog.text.count("primaire API hersteld") == 1
+    assert feed.source == "primary"
+
+
+async def test_alarmeringen_is_the_last_backup(caplog):
+    session = FakeSession(
+        [TimeoutError(), FakeResponse(500), FakeResponse(200, text=ALARMERINGEN)]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        feed = await P2000Api(session).fetch_feed()
+
+    assert feed.source == "alarmeringen"
+    assert session.urls[2] == P2000Api.URL_ALARMERINGEN
+    assert "backup RSS niet bereikbaar" in caplog.text
 
 
 # --- primaire API -----------------------------------------------------------
@@ -466,6 +514,93 @@ def test_one_unreadable_item_does_not_drop_the_feed(caplog, monkeypatch):
     assert caplog.text.count("overgeslagen") == 1
 
 
+def test_priority_is_read_from_the_pager_text():
+    result = primary(LIVE_FEED, {})
+
+    assert result["prio"] == "A1"
+    assert primary(LIVE_FEED, {"woonplaatsen": "Rotterdam"})["prio"] == "B2"
+    assert API.priority_code("P 1 BDH-05 Reanimatie") == "P1"
+    assert API.priority_code("Prio 2 Hoefkade") == "P2"
+    assert API.priority_code("a2 nieuwegein") == "A2"
+    assert API.priority_code("Ambulance naar Gouda") == ""
+
+
+def test_regions_match_across_spellings():
+    def regio_alert(regio):
+        return {
+            "meldingen": [
+                {
+                    "id": "1",
+                    "melding": "Test",
+                    "dienstid": "3",
+                    "dienst": "Ambulance",
+                    "regio": regio,
+                    "plaats": "",
+                    "capcodes": [],
+                }
+            ]
+        }
+
+    assert primary(regio_alert("Brabant Zuid-Oost"), {"regios": ["brabant-zuidoost"]})
+    assert primary(
+        regio_alert("Noord- en Oost Gelderland"),
+        {"regios": ["noord-en-oost-gelderland"]},
+    )
+    assert primary(regio_alert("Eenheid Amsterdam"), {"regios": ["eenheid-amsterdam"]})
+    assert primary(regio_alert("Amsterdam-Amstelland"), {"regios": ["eenheid-amsterdam"]}) is None
+    assert rss(
+        RSS.replace("Amsterdam Amstelland", "Noord en Oost Gelderland"),
+        {"regios": ["noord-en-oost-gelderland"]},
+    )
+
+
+def test_place_names_match_regardless_of_punctuation():
+    data = {
+        "meldingen": [
+            {
+                "id": "1",
+                "melding": "A1 Spuihof",
+                "dienstid": "3",
+                "dienst": "Ambulance",
+                "plaats": "3295HA  S Gravendeel",
+                "capcodes": [],
+            }
+        ]
+    }
+
+    assert primary(data, {"woonplaatsen": ["'s-Gravendeel"]})
+
+
+def test_radius_filter_and_distance():
+    utrecht = (52.0907, 5.1214)
+    amsterdam = P2000Filter.from_config({"radius": 50}, center=utrecht)
+    near = P2000Filter.from_config({"radius": 10}, center=utrecht)
+
+    result = find_alert(
+        P2000Feed("primary", P2000Api(None)._primary_incidents(LIVE_FEED)),
+        amsterdam,
+    )
+
+    assert result["id"] == "26539747"
+    assert 30 < result["afstand_km"] < 40
+    assert primary(LIVE_FEED, {}) is not None
+    assert (
+        find_alert(
+            P2000Feed("primary", P2000Api(None)._primary_incidents(LIVE_FEED)),
+            near,
+        )
+        is None
+    )
+
+
+def test_find_alerts_yields_every_match_newest_first():
+    feed = P2000Feed("primary", P2000Api(None)._primary_incidents(LIVE_FEED))
+
+    ids = [alert["id"] for alert in API.find_alerts(feed, P2000Filter())]
+
+    assert ids == ["26539747", "26539331"]
+
+
 def test_fingerprint_tells_repeats_with_the_same_text_apart():
     one = {"source": "primary", "id": "1", "tekstmelding": "A2 Weesp"}
     two = {"source": "primary", "id": "2", "tekstmelding": "A2 Weesp"}
@@ -515,10 +650,13 @@ def test_recognizes_prio_word_and_groups_duplicate_items():
     result = rss(RSS, {"prio1": 1, "diensten": ["2"]})
 
     assert result["dienst"] == "Brandweerdiensten"
-    assert result["prio"] == "1"
+    assert result["prio"] == "P1"
+    assert result["prio1"] == "1"
+    assert result["dienstid"] == "2"
     assert result["datum"] == "2026-06-24"
     assert result["latitude"] == 52.3
-    assert result["tijd"] == "2026-06-24T13:38:16+01:00"
+    # Omgerekend naar Nederlandse tijd, zoals de andere bronnen.
+    assert result["tijd"] == "2026-06-24T14:38:16+02:00"
     assert {entry["capcode"] for entry in result["capcodes"]} == {
         "2029577",
         "0102998",
@@ -541,7 +679,8 @@ def test_lifeliner_filter():
     result = rss(RSS, {"lifeliners": 1, "diensten": ["3"]})
 
     assert result["melding"] == "A1 Lifeliner naar Gouda"
-    assert result["prio"] == "1"
+    assert result["prio"] == "A1"
+    assert result["dienstid"] == "5"
 
 
 def test_invalid_xml_raises_communication_error():
@@ -561,3 +700,81 @@ def test_prio_filter_rejects_unknown_letter_one_codes():
 
 def test_rss_place_filter_does_not_match_inside_another_word():
     assert rss(RSS, {"woonplaatsen": ["Dam"]}) is None
+
+
+# --- alarmeringen.nl --------------------------------------------------------
+
+ALARMERINGEN = """\
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>Alarmeringen.nl feed</title>
+<item>
+  <title>a1 ambu 18193 spuihof 3295ha 's-gravendeel sg</title>
+  <link>https://alarmeringen.nl/zuid-holland/zuid-holland-zuid/s-gravendeel/56274296/p2000-ambulance.html?utm_source=rss</link>
+  <description>Ambulance met spoed naar Spuihof in 'S-Gravendeel</description>
+  <pubDate>Tue, 22 Dec 2026 18:58:39 +0000</pubDate>
+  <guid>898583d417df0acf9228801791813e11</guid>
+</item>
+<item>
+  <title>p 1 brt-01 br wegvervoer auto vredehofplein s</title>
+  <link>https://alarmeringen.nl/limburg/limburg-zuid/sittard/56274344/p2000-voertuigbrand.html</link>
+  <description>Voertuigbrand op Vredehofplein in Sittard</description>
+  <pubDate>Tue, 22 Dec 2026 18:57:00 +0000</pubDate>
+  <guid>aaaa</guid>
+</item>
+<item>
+  <title>1 voertuig te water moezelweg europoort rotte</title>
+  <link>https://alarmeringen.nl/utrecht/nieuwegein/56274318/p2000-politie.html</link>
+  <description>Politie naar Moezelweg in Nieuwegein voor Voertuig te water</description>
+  <pubDate>Tue, 22 Dec 2026 18:56:00 +0000</pubDate>
+  <guid>bbbb</guid>
+</item>
+<item>
+  <title>prio 1 hoefkade sgravh ongeval wegvervoer</title>
+  <link>https://alarmeringen.nl/messages/</link>
+  <description>Ongeval met letsel op Hoefkade</description>
+  <pubDate>Tue, 22 Dec 2026 18:55:00 +0000</pubDate>
+  <guid>cccc</guid>
+</item>
+</channel></rss>
+"""
+
+
+def alarmeringen(config):
+    feed = P2000Feed("alarmeringen", API._alarmeringen_incidents(ALARMERINGEN))
+    return list(API.find_alerts(feed, P2000Filter.from_config(config)))
+
+
+def test_alarmeringen_alerts_are_normalized():
+    first, fire, police, unknown = alarmeringen({})
+
+    assert first["id"] == "898583d417df0acf9228801791813e11"
+    assert first["tekstmelding"] == "Ambulance met spoed naar Spuihof in 'S-Gravendeel"
+    assert first["plaats"] == "'S-Gravendeel"
+    assert first["regio"] == "Zuid-Holland Zuid"
+    assert first["dienst"] == "Ambulance"
+    assert first["prio"] == "A1"
+    assert first["tijd"] == "2026-12-22T19:58:39+01:00"
+    assert first["latitude"] is None
+    assert first["source"] == "alarmeringen"
+
+    assert (fire["dienstid"], fire["regio"], fire["plaats"]) == (
+        "2",
+        "Zuid-Limburg",
+        "Sittard",
+    )
+    # Zonder regio in de link is de regio de provincie.
+    assert (police["dienstid"], police["regio"]) == ("1", "Utrecht")
+    # "Prio 1" kan politie of brandweer zijn: liever onbekend dan fout.
+    assert (unknown["dienstid"], unknown["prio"], unknown["plaats"]) == ("", "P1", "")
+
+
+def test_alarmeringen_filters():
+    assert [a["plaats"] for a in alarmeringen({"woonplaatsen": "'s-Gravendeel"})] == [
+        "'S-Gravendeel"
+    ]
+    assert [a["plaats"] for a in alarmeringen({"regios": ["zuid-limburg"]})] == [
+        "Sittard"
+    ]
+    assert [a["dienst"] for a in alarmeringen({"diensten": ["1"]})] == ["Politie"]
+    # Geen capcodes in deze bron: een capcodefilter vindt er niets.
+    assert alarmeringen({"capcodes": "120115"}) == []

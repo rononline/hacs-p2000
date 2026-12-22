@@ -12,11 +12,14 @@ from .coordinator import (
     async_release_coordinator,
 )
 
-PLATFORMS = [Platform.SENSOR, Platform.EVENT]
+PLATFORMS = [Platform.SENSOR, Platform.EVENT, Platform.GEO_LOCATION]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: P2000ConfigEntry) -> bool:
-    p2000_filter = P2000Filter.from_config({**entry.data, **entry.options})
+    p2000_filter = P2000Filter.from_config(
+        {**entry.data, **entry.options},
+        center=(hass.config.latitude, hass.config.longitude),
+    )
     coordinator = async_acquire_coordinator(
         hass, p2000_filter.capcodes, entry.entry_id
     )

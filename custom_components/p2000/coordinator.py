@@ -31,7 +31,7 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 # Het interval loopt vanaf het einde van een ronde. Een trage ronde (20 s
-# primair plus 10 s RSS) schuift de volgende dus op in plaats van ermee te
+# primair plus de backups) schuift de volgende dus op in plaats van ermee te
 # botsen, zoals bij de oude polling per sensor.
 UPDATE_INTERVAL = timedelta(seconds=30)
 
@@ -52,11 +52,11 @@ class P2000Coordinator(DataUpdateCoordinator[P2000Feed]):
         self.capcodes = capcodes
         self.entry_ids: set[str] = set()
         self.first_refresh: asyncio.Task | None = None
-        self._api = P2000Api(async_get_clientsession(hass))
+        self.api = P2000Api(async_get_clientsession(hass))
 
     async def _async_update_data(self) -> P2000Feed:
         try:
-            return await self._api.fetch_feed(self.capcodes)
+            return await self.api.fetch_feed(self.capcodes)
         except P2000CommunicationError as exc:
             raise UpdateFailed(str(exc)) from exc
 

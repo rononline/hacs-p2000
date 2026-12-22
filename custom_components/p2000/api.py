@@ -1,17 +1,20 @@
-"""Fetch P2000 alerts and pick the one that matches a config entry.
+"""Fetch P2000 alerts and pick the ones that match a config entry.
 
 Fetching and filtering are separate on purpose. Every config entry reads the
 same feed, so the coordinator fetches it once (`P2000Api.fetch_feed`) and each
-entry filters that shared result on its own (`find_alert`).
+entry filters that shared result on its own (`find_alerts`).
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+import time
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
@@ -24,13 +27,28 @@ _LOGGER = logging.getLogger(__name__)
 
 _POSTCODE_PREFIX = re.compile(r"^\d{4}\s*[A-Z]{2}\s+")
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_PRIO1_RSS = re.compile(
-    r"^(?:A\s*1|P\s*1|PRIO\s*1)(?=[\s,\[])",
+# A1/A2/B1/B2 (ambulance), P 1..P 5 (brandweer) en "Prio 1" (politie), aan
+# het begin van de ruwe pagertekst.
+_PRIO_CODE = re.compile(
+    r"^(?:(?P<letter>[AB])\s*(?P<ab>[0-2])"
+    r"|P\s*(?P<p>[1-5])"
+    r"|PRIO\s*(?P<prio>[1-5]))(?=[\s,:\[]|$)",
     re.IGNORECASE,
 )
+_PRIO1_CODES = frozenset({"A0", "A1", "P1"})
 
-DIENSTID_LIFELINER = "5"
+DIENSTID_POLITIE = "1"
+DIENSTID_BRANDWEER = "2"
 DIENSTID_AMBULANCE = "3"
+DIENSTID_KUSTWACHT = "4"
+DIENSTID_LIFELINER = "5"
+_DIENST_LABELS = {
+    DIENSTID_POLITIE: "Politie",
+    DIENSTID_BRANDWEER: "Brandweer",
+    DIENSTID_AMBULANCE: "Ambulance",
+    DIENSTID_KUSTWACHT: "Kustwacht",
+    DIENSTID_LIFELINER: "Lifeliner",
+}
 _LOCAL_TIMEZONE = ZoneInfo("Europe/Amsterdam")
 _RESERVED = ("", "gereserveerd")
 
@@ -41,11 +59,57 @@ _RESERVED = ("", "gereserveerd")
 _ANNOUNCEMENT_SERVICE = "alarmeringdroid"
 
 _SERVICE_MAPPING = {
-    "1": "politie",
-    "2": "brandweer",
-    "3": "ambu",
-    "4": "kustwacht",
-    "5": "lifeliner",
+    DIENSTID_POLITIE: "politie",
+    DIENSTID_BRANDWEER: "brandweer",
+    DIENSTID_AMBULANCE: "ambu",
+    DIENSTID_KUSTWACHT: "kustwacht",
+    DIENSTID_LIFELINER: "lifeliner",
+}
+
+# Veiligheidsregio's en politie-eenheden. Elke bron spelt ze anders
+# ("Noord- en Oost Gelderland", "Noord en Oost Gelderland",
+# "noord-en-oost-gelderland", "Brabant Zuid-Oost", "limburg-zuid"), dus er
+# wordt vergeleken op letters en cijfers alleen, plus de aliassen hieronder
+# voor namen die echt verschillen.
+REGIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "groningen": ("Groningen", ()),
+    "fryslan": ("Fryslân", ("friesland",)),
+    "drenthe": ("Drenthe", ()),
+    "ijsselland": ("IJsselland", ()),
+    "twente": ("Twente", ()),
+    "noord-en-oost-gelderland": ("Noord- en Oost-Gelderland", ()),
+    "gelderland-midden": ("Gelderland-Midden", ()),
+    "gelderland-zuid": ("Gelderland-Zuid", ()),
+    "utrecht": ("Utrecht", ()),
+    "noord-holland-noord": ("Noord-Holland Noord", ()),
+    "zaanstreek-waterland": ("Zaanstreek-Waterland", ()),
+    "kennemerland": ("Kennemerland", ()),
+    "amsterdam-amstelland": ("Amsterdam-Amstelland", ()),
+    "gooi-en-vechtstreek": ("Gooi en Vechtstreek", ()),
+    "flevoland": ("Flevoland", ()),
+    "haaglanden": ("Haaglanden", ()),
+    "hollands-midden": ("Hollands Midden", ()),
+    "rotterdam-rijnmond": ("Rotterdam-Rijnmond", ()),
+    "zuid-holland-zuid": ("Zuid-Holland Zuid", ()),
+    "zeeland": ("Zeeland", ()),
+    "midden-en-west-brabant": ("Midden- en West-Brabant", ()),
+    "brabant-noord": ("Brabant-Noord", ()),
+    "brabant-zuidoost": ("Brabant-Zuidoost", ()),
+    "limburg-noord": ("Limburg-Noord", ()),
+    "zuid-limburg": ("Zuid-Limburg", ("limburg-zuid",)),
+    "eenheid-noord-nederland": ("Politie Noord-Nederland", ("eenheid noord-nederland",)),
+    "eenheid-oost-nederland": ("Politie Oost-Nederland", ("eenheid oost-nederland",)),
+    "eenheid-midden-nederland": ("Politie Midden-Nederland", ("eenheid midden-nederland",)),
+    "eenheid-noord-holland": ("Politie Noord-Holland", ("eenheid noord-holland",)),
+    "eenheid-amsterdam": ("Politie Amsterdam", ("eenheid amsterdam",)),
+    "eenheid-den-haag": ("Politie Den Haag", ("eenheid den haag",)),
+    "eenheid-rotterdam": ("Politie Rotterdam", ("eenheid rotterdam",)),
+    "eenheid-zeeland-west-brabant": (
+        "Politie Zeeland-West-Brabant",
+        ("eenheid zeeland-west-brabant",),
+    ),
+    "eenheid-oost-brabant": ("Politie Oost-Brabant", ("eenheid oost-brabant",)),
+    "eenheid-limburg": ("Politie Limburg", ("eenheid limburg",)),
 }
 
 # De primaire API mag er lang over doen. Op 06-12-2026 gemeten schommelde de
@@ -54,6 +118,9 @@ _SERVICE_MAPPING = {
 # de server nog aan het antwoorden was.
 _PRIMARY_TIMEOUT = ClientTimeout(total=20)
 _BACKUP_TIMEOUT = ClientTimeout(total=10)
+# Na een storing van de primaire API eerst een tijd de backups gebruiken. Zo
+# kost niet elke ronde opnieuw 20 s wachten voordat de backup aan bod komt.
+PRIMARY_RETRY_DELAY = 300
 
 
 class P2000CommunicationError(Exception):
@@ -76,13 +143,29 @@ def _describe_exception(exc):
     return f"{name}: {text}" if text else name
 
 
-def _split(value) -> list[str]:
-    """Accept both the comma-separated text of the form and a list."""
+def split_values(value) -> list[str]:
+    """Accept both comma-separated text (older entries) and a list."""
     if not value:
         return []
     if isinstance(value, str):
         value = value.split(",")
     return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _key(text) -> str:
+    """Compare names on their letters and digits only, without accents."""
+    decomposed = unicodedata.normalize("NFKD", str(text))
+    return "".join(
+        char for char in decomposed.casefold() if char.isalnum()
+    )
+
+
+_REGION_KEYS = {
+    region_id: frozenset(
+        {_key(label), _key(region_id), *(_key(alias) for alias in aliases)}
+    )
+    for region_id, (label, aliases) in REGIONS.items()
+}
 
 
 def _capcode_key(capcode) -> str:
@@ -95,6 +178,28 @@ def _capcode_key(capcode) -> str:
     return str(capcode).strip().lstrip("0")
 
 
+def _distance_km(origin, latitude, longitude) -> float:
+    lat1, lon1 = map(math.radians, origin)
+    lat2, lon2 = math.radians(latitude), math.radians(longitude)
+    a = (
+        math.sin((lat2 - lat1) / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    )
+    return 2 * 6371.0 * math.asin(math.sqrt(a))
+
+
+def priority_code(*texts) -> str:
+    """Read the priority (A1, B2, P1, ...) from the start of a pager text."""
+    for text in texts:
+        match = _PRIO_CODE.match(str(text or "").strip())
+        if match is None:
+            continue
+        if match["letter"]:
+            return f"{match['letter'].upper()}{match['ab']}"
+        return f"P{match['p'] or match['prio']}"
+    return ""
+
+
 @dataclass(frozen=True)
 class P2000Filter:
     """The filters of one config entry, parsed once."""
@@ -105,22 +210,30 @@ class P2000Filter:
     services: frozenset[str] = frozenset()
     prio1: bool = False
     lifeliners: bool = False
+    radius_km: float = 0.0
+    center: tuple[float, float] | None = None
 
     @classmethod
-    def from_config(cls, config: Mapping[str, Any]) -> P2000Filter:
+    def from_config(
+        cls,
+        config: Mapping[str, Any],
+        center: tuple[float, float] | None = None,
+    ) -> P2000Filter:
         return cls(
             places=tuple(
                 place.casefold()
-                for place in _split(config.get("woonplaatsen"))
-                + _split(config.get("gemeenten"))
+                for place in split_values(config.get("woonplaatsen"))
+                + split_values(config.get("gemeenten"))
             ),
             regios=tuple(
-                regio.casefold() for regio in _split(config.get("regios"))
+                regio.casefold() for regio in split_values(config.get("regios"))
             ),
-            capcodes=tuple(sorted(set(_split(config.get("capcodes"))))),
-            services=frozenset(_split(config.get("diensten"))),
+            capcodes=tuple(sorted(set(split_values(config.get("capcodes"))))),
+            services=frozenset(split_values(config.get("diensten"))),
             prio1=bool(config.get("prio1")),
             lifeliners=bool(config.get("lifeliners")),
+            radius_km=float(config.get("radius") or 0),
+            center=center,
         )
 
     @property
@@ -146,16 +259,34 @@ class P2000Filter:
         )
 
     def matches_regio(self, regios) -> bool:
-        """Match a configured region as part of the region's name.
+        """Match a region from the list, or free text as part of the name.
 
-        Bewust een deel van de naam: "Amsterdam" vangt zowel
-        "Amsterdam-Amstelland" (brandweer, ambulance) als
-        "Eenheid Amsterdam" (politie).
+        Vrije tekst blijft een deel van de naam: "Amsterdam" vangt zowel
+        "Amsterdam-Amstelland" (brandweer, ambulance) als "Eenheid
+        Amsterdam" (politie).
         """
         if not self.regios:
             return True
-        regios = [regio.casefold() for regio in regios]
-        return any(wanted in regio for wanted in self.regios for regio in regios)
+        keys = {_key(regio) for regio in regios}
+        for wanted in self.regios:
+            if wanted in _REGION_KEYS:
+                if keys & _REGION_KEYS[wanted]:
+                    return True
+            elif any(_key(wanted) in key for key in keys):
+                return True
+        return False
+
+    def distance_km(self, latitude, longitude) -> float | None:
+        if self.center is None or latitude is None or longitude is None:
+            return None
+        return _distance_km(self.center, latitude, longitude)
+
+    def matches_position(self, latitude, longitude) -> bool:
+        """Without coordinates an alert cannot be inside the radius."""
+        if not self.radius_km:
+            return True
+        distance = self.distance_km(latitude, longitude)
+        return distance is not None and distance <= self.radius_km
 
 
 @dataclass(frozen=True)
@@ -163,7 +294,8 @@ class P2000Feed:
     """One fetched feed, ready to be filtered by any number of entries.
 
     `incidents` holds, per incident and in feed order, the alerts that belong
-    to it: normalized alerts for the primary API, raw item variants for RSS.
+    to it: normalized alerts for the primary API and alarmeringen.nl, raw
+    item variants for the RSS backup.
     """
 
     source: str
@@ -175,40 +307,95 @@ class P2000Api:
     URL_BACKUP = (
         "https://p2000.brandweer-berkel-enschot.nl/homeassistant/rss.asp"
     )
+    URL_ALARMERINGEN = "https://alarmeringen.nl/feeds/all.rss"
 
-    def __init__(self, session):
+    def __init__(self, session, clock=time.monotonic):
         self._session = session
-        self._primary_failing = False
+        self._clock = clock
+        self._primary_retry_at = 0.0
+        self._failing: set[str] = set()
         self._broken_items_logged = False
 
+    def status(self) -> dict[str, Any]:
+        """Describe the source state, for diagnostics."""
+        return {
+            "failing_sources": sorted(self._failing),
+            "primary_retry_in": max(
+                0, round(self._primary_retry_at - self._clock())
+            ),
+        }
+
     async def fetch_feed(self, capcodes=()) -> P2000Feed:
-        """Fetch the primary feed, or the RSS backup when it fails.
+        """Fetch the primary feed, or a backup when it fails.
 
         `capcodes` is the only filter the primary API applies server-side:
         with it the feed covers a different window (up to a week back), so it
         is part of what is fetched. All other filters are applied afterwards.
         """
+        errors: list[str] = []
+        primary_skipped = self._clock() < self._primary_retry_at
+        if not primary_skipped:
+            feed = await self._try_primary(capcodes, errors)
+            if feed is not None:
+                return feed
+
+        for name, fetch in (
+            ("backup RSS", self._fetch_rss),
+            ("alarmeringen.nl", self._fetch_alarmeringen),
+        ):
+            try:
+                feed = await fetch()
+            except P2000CommunicationError as exc:
+                errors.append(str(exc))
+                if self._mark_failing(name):
+                    _LOGGER.warning("P2000 %s niet bereikbaar: %s", name, exc)
+                continue
+            if self._mark_recovered(name):
+                _LOGGER.info("P2000 %s hersteld", name)
+            return feed
+
+        # Alle backups vielen weg terwijl de primaire API in de wacht stond:
+        # dan toch nog die proberen, liever laat dan niets.
+        if primary_skipped:
+            feed = await self._try_primary(capcodes, errors)
+            if feed is not None:
+                return feed
+
+        raise P2000CommunicationError("; ".join(errors))
+
+    async def _try_primary(self, capcodes, errors) -> P2000Feed | None:
         try:
             data = await self._fetch_primary(capcodes)
             incidents = self._primary_incidents(data)
-        except Exception as exc:  # noqa: BLE001 - elke fout: terugvallen op de RSS
-            if not self._primary_failing:
-                self._primary_failing = True
+        except Exception as exc:  # noqa: BLE001 - elke fout: terugvallen
+            self._primary_retry_at = self._clock() + PRIMARY_RETRY_DELAY
+            errors.append(f"primaire API: {_describe_exception(exc)}")
+            if self._mark_failing("primary"):
                 _LOGGER.warning(
-                    "Fout bij P2000 API: %s. Start backup procedure",
+                    "Fout bij P2000 API: %s. Start backup procedure; de "
+                    "primaire API wordt over %d minuten opnieuw geprobeerd",
                     _describe_exception(exc),
+                    PRIMARY_RETRY_DELAY // 60,
                 )
-            try:
-                return await self._fetch_rss()
-            except P2000CommunicationError as rss_exc:
-                raise P2000CommunicationError(
-                    f"primaire API: {_describe_exception(exc)}; {rss_exc}"
-                ) from rss_exc
+            return None
 
-        if self._primary_failing:
-            self._primary_failing = False
+        self._primary_retry_at = 0.0
+        if self._mark_recovered("primary"):
             _LOGGER.info("P2000 primaire API hersteld")
         return P2000Feed("primary", incidents)
+
+    def _mark_failing(self, name) -> bool:
+        """Return True on the first failure, so it is logged once."""
+        if name in self._failing:
+            return False
+        self._failing.add(name)
+        return True
+
+    def _mark_recovered(self, name) -> bool:
+        if name not in self._failing:
+            return False
+        self._failing.discard(name)
+        return True
 
     async def _fetch_primary(self, capcodes):
         request_filter = {"capcodes": list(capcodes)} if capcodes else {}
@@ -259,55 +446,165 @@ class P2000Api:
         self._broken_items_logged = bool(broken)
         return tuple(incidents)
 
-    async def _fetch_rss(self) -> P2000Feed:
+    async def _get_text(self, name, url) -> str:
         try:
             async with self._session.get(
-                self.URL_BACKUP, allow_redirects=True, timeout=_BACKUP_TIMEOUT
+                url, allow_redirects=True, timeout=_BACKUP_TIMEOUT
             ) as response:
                 if response.status != 200:
                     raise P2000CommunicationError(
-                        f"backup RSS: HTTP-status {response.status}"
+                        f"{name}: HTTP-status {response.status}"
                     )
-                content = await response.text()
+                return await response.text()
         except P2000CommunicationError:
             raise
         except Exception as exc:
             raise P2000CommunicationError(
-                f"backup RSS: {_describe_exception(exc)}"
+                f"{name}: {_describe_exception(exc)}"
             ) from exc
 
+    async def _fetch_rss(self) -> P2000Feed:
+        content = await self._get_text("backup RSS", self.URL_BACKUP)
         return P2000Feed("rss", _rss_incidents(content))
+
+    async def _fetch_alarmeringen(self) -> P2000Feed:
+        content = await self._get_text("alarmeringen.nl", self.URL_ALARMERINGEN)
+        return P2000Feed("alarmeringen", _alarmeringen_incidents(content))
+
+
+def find_alerts(feed: P2000Feed, p2000_filter: P2000Filter) -> Iterator[dict]:
+    """Yield every alert in `feed` that passes `p2000_filter`, newest first.
+
+    Eén melding per incident: van een incident met meerdere regels wordt de
+    best passende gekozen.
+    """
+    if feed.source == "rss":
+        for variants in feed.incidents:
+            if not _matches_rss_filter(variants, p2000_filter):
+                continue
+            alert = _normalize_rss_alert(variants)
+            if p2000_filter.matches_position(
+                alert["latitude"], alert["longitude"]
+            ):
+                yield _with_distance(alert, p2000_filter)
+        return
+
+    # Per incident (in feedvolgorde) de beste regel kiezen: een concrete
+    # dienst gaat voor een "Gereserveerd"-regel van hetzelfde incident.
+    for alerts in feed.incidents:
+        match = next(
+            (
+                alert
+                for skip_reserved in (True, False)
+                for alert in alerts
+                if not (
+                    skip_reserved and alert["dienst"].casefold() in _RESERVED
+                )
+                and _matches_alert_filter(alert, p2000_filter)
+            ),
+            None,
+        )
+        if match is not None:
+            yield _with_distance(dict(match), p2000_filter)
 
 
 def find_alert(feed: P2000Feed, p2000_filter: P2000Filter) -> dict | None:
     """Return the newest alert in `feed` that passes `p2000_filter`."""
-    if feed.source == "rss":
-        for variants in feed.incidents:
-            if _matches_rss_filter(variants, p2000_filter):
-                return _normalize_rss_alert(variants)
-        return None
-
-    # Per incident (in feedvolgorde) de beste subitem kiezen: een concrete
-    # dienst gaat voor een "Gereserveerd"-regel van hetzelfde incident.
-    for alerts in feed.incidents:
-        for skip_reserved in (True, False):
-            for alert in alerts:
-                if skip_reserved and alert["dienst"].casefold() in _RESERVED:
-                    continue
-                if _matches_primary_filter(alert, p2000_filter):
-                    return dict(alert)
-    return None
+    return next(find_alerts(feed, p2000_filter), None)
 
 
 def alert_fingerprint(alert: Mapping[str, Any]) -> str:
     """Identify one alert, so a repeat of the same text still counts as new."""
-    if alert.get("source") == "primary" and alert.get("id"):
-        return f"primary:{alert['id']}"
+    if alert.get("id"):
+        return f"{alert.get('source', '')}:{alert['id']}"
     return "{}:{}|{}".format(
         alert.get("source", ""),
         alert.get("tekstmelding", ""),
         alert.get("tijd", ""),
     )
+
+
+def _with_distance(alert, p2000_filter: P2000Filter):
+    distance = p2000_filter.distance_km(alert["latitude"], alert["longitude"])
+    if distance is not None:
+        alert["afstand_km"] = round(distance, 1)
+    return alert
+
+
+def _local_iso(timestamp: datetime) -> tuple[str, str]:
+    local = timestamp.astimezone(_LOCAL_TIMEZONE)
+    return local.date().isoformat(), local.isoformat()
+
+
+def _clean_plaats(plaats):
+    return _POSTCODE_PREFIX.sub("", plaats).strip()
+
+
+def _contains_term(text, term):
+    """Match a configured term without matching inside another word."""
+    return re.search(
+        rf"(?<!\w){re.escape(term)}(?!\w)",
+        text.casefold(),
+    ) is not None
+
+
+def _matches_place(plaats, tekst, wanted_places):
+    """Match on the alert's place, or on a place named in its text.
+
+    De bronnen kennen geen gemeenteveld; ook een ingevulde gemeente wordt
+    dus vergeleken met de woonplaats en met de meldingstekst.
+    """
+    place_key = _key(plaats)
+    return any(
+        (place_key and place_key == _key(wanted)) or _contains_term(tekst, wanted)
+        for wanted in wanted_places
+    )
+
+
+def _matches_alert_filter(alert, p2000_filter: P2000Filter) -> bool:
+    """Apply every selected filter to one normalized alert."""
+    dienst_id = alert["dienstid"]
+
+    if p2000_filter.prio1 and alert["prio1"] != "1":
+        return False
+
+    if p2000_filter.lifeliners and dienst_id != DIENSTID_LIFELINER:
+        return False
+
+    if p2000_filter.places and not _matches_place(
+        alert["plaats"], alert["tekstmelding"], p2000_filter.places
+    ):
+        return False
+
+    if not p2000_filter.matches_regio([alert["regio"]]):
+        return False
+
+    if not p2000_filter.matches_service(dienst_id):
+        return False
+
+    if not p2000_filter.matches_position(alert["latitude"], alert["longitude"]):
+        return False
+
+    return p2000_filter.matches_capcodes(
+        entry["capcode"] for entry in alert["capcodes"]
+    )
+
+
+def _coordinate(value):
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _position(latitude, longitude):
+    """Return both coordinates, or neither: 0,0 means "unknown" here."""
+    latitude, longitude = _coordinate(latitude), _coordinate(longitude)
+    if latitude is None or longitude is None or (latitude == longitude == 0):
+        return None, None
+    return latitude, longitude
 
 
 # --- primaire API ---------------------------------------------------------
@@ -334,48 +631,6 @@ def _is_announcement(melding) -> bool:
         return int(melding.get("id")) <= 0
     except (TypeError, ValueError):
         return False
-
-
-def _clean_plaats(plaats):
-    return _POSTCODE_PREFIX.sub("", plaats).strip()
-
-
-def _contains_term(text, term):
-    """Match a configured term without matching inside another word."""
-    return re.search(
-        rf"(?<!\w){re.escape(term)}(?!\w)",
-        text.casefold(),
-    ) is not None
-
-
-def _matches_place(plaats, tekst, wanted_places):
-    """Match on the alert's place, or on a place named in its text.
-
-    De API kent geen gemeenteveld; ook een ingevulde gemeente wordt dus
-    vergeleken met de woonplaats en met de meldingstekst.
-    """
-    cleaned_place = plaats.casefold()
-    return any(
-        cleaned_place == wanted or _contains_term(tekst, wanted)
-        for wanted in wanted_places
-    )
-
-
-def _coordinate(value):
-    if value in (None, ""):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _position(latitude, longitude):
-    """Return both coordinates, or neither: 0,0 means "unknown" here."""
-    latitude, longitude = _coordinate(latitude), _coordinate(longitude)
-    if latitude is None or longitude is None or (latitude == longitude == 0):
-        return None, None
-    return latitude, longitude
 
 
 def _primary_date(date_value):
@@ -459,7 +714,8 @@ def _normalize_primary_alert(melding):
     text = str(melding.get("tekstmelding") or melding.get("melding") or "")
     capcodes = _capcode_entries(melding.get("capcodes"))
     latitude, longitude = _position(melding.get("lat"), melding.get("lon"))
-    prio1 = str(melding.get("prio1") or "") == "1"
+    code = priority_code(melding.get("melding"), text)
+    prio1 = str(melding.get("prio1") or "") == "1" or code in _PRIO1_CODES
     alert_date, alert_time = _primary_datetime(
         melding.get("datum"), melding.get("tijd")
     )
@@ -475,7 +731,7 @@ def _normalize_primary_alert(melding):
             "plaats": _clean_plaats(str(melding.get("plaats") or "")),
             "capcode": capcodes[0]["capcode"] if capcodes else "",
             "capcodes": capcodes,
-            "prio": "1" if prio1 else "Unknown",
+            "prio": code,
             "prio1": "1" if prio1 else "0",
             "datum": alert_date,
             "tijd": alert_time,
@@ -485,32 +741,6 @@ def _normalize_primary_alert(melding):
         }
     )
     return alert
-
-
-def _matches_primary_filter(alert, p2000_filter: P2000Filter) -> bool:
-    """Apply every selected filter to the same individual alert."""
-    dienst_id = alert["dienstid"]
-
-    if p2000_filter.prio1 and alert["prio1"] != "1":
-        return False
-
-    if p2000_filter.lifeliners and dienst_id != DIENSTID_LIFELINER:
-        return False
-
-    if p2000_filter.places and not _matches_place(
-        alert["plaats"], alert["tekstmelding"], p2000_filter.places
-    ):
-        return False
-
-    if not p2000_filter.matches_regio([alert["regio"]]):
-        return False
-
-    if not p2000_filter.matches_service(dienst_id):
-        return False
-
-    return p2000_filter.matches_capcodes(
-        entry["capcode"] for entry in alert["capcodes"]
-    )
 
 
 # --- backup RSS -----------------------------------------------------------
@@ -523,10 +753,16 @@ def _safe_text(item, tag_name):
     return ""
 
 
+def _parse_xml(content, name):
+    try:
+        return ET.fromstring(content)
+    except ET.ParseError as exc:
+        raise P2000CommunicationError(f"{name}: XML parse fout: {exc}") from exc
+
+
 def _parse_rss_datetime(pub_date):
     try:
-        timestamp = parsedate_to_datetime(pub_date)
-        return timestamp.date().isoformat(), timestamp.isoformat()
+        return _local_iso(parsedate_to_datetime(pub_date))
     except (TypeError, ValueError, OverflowError):
         return "", pub_date or ""
 
@@ -552,12 +788,7 @@ def _rss_item(item):
 
 def _rss_incidents(content):
     """Group the RSS items per incident: one item per capcode in the feed."""
-    try:
-        root = ET.fromstring(content)
-    except ET.ParseError as exc:
-        raise P2000CommunicationError(
-            f"backup RSS: XML parse fout: {exc}"
-        ) from exc
+    root = _parse_xml(content, "backup RSS")
 
     incidents = {}
     for item in root.findall(".//item"):
@@ -582,12 +813,12 @@ def _rss_variant_score(variant):
     return score
 
 
-def _rss_is_prio1(variants):
-    return any(
-        _PRIO1_RSS.match(variant["message"])
-        or _PRIO1_RSS.match(variant["title"])
-        for variant in variants
-    )
+def _rss_priority(variants):
+    for variant in variants:
+        code = priority_code(variant["message"], variant["title"])
+        if code:
+            return code
+    return ""
 
 
 def _matches_rss_filter(variants, p2000_filter: P2000Filter) -> bool:
@@ -598,7 +829,7 @@ def _matches_rss_filter(variants, p2000_filter: P2000Filter) -> bool:
         or "lifeliner" in full_text
     )
 
-    if p2000_filter.prio1 and not _rss_is_prio1(variants):
+    if p2000_filter.prio1 and _rss_priority(variants) not in _PRIO1_CODES:
         return False
 
     if p2000_filter.lifeliners and not is_lifeliner:
@@ -634,6 +865,18 @@ def _matches_rss_filter(variants, p2000_filter: P2000Filter) -> bool:
     return True
 
 
+def _rss_service_id(variants) -> str:
+    diensten = " ".join(variant["dienst"].casefold() for variant in variants)
+    if "lifeliner" in diensten or any(
+        "lifeliner" in variant["full_text"] for variant in variants
+    ):
+        return DIENSTID_LIFELINER
+    for service_id, name in _SERVICE_MAPPING.items():
+        if name in diensten:
+            return service_id
+    return ""
+
+
 def _normalize_rss_alert(variants):
     best = max(variants, key=_rss_variant_score)
     capcodes = [
@@ -644,20 +887,121 @@ def _normalize_rss_alert(variants):
     ]
     text = best["message"] or best["title"]
     alert_date, alert_time = _parse_rss_datetime(best["pub_date"])
-    prio1 = _rss_is_prio1(variants)
+    code = _rss_priority(variants)
+    dienst = best["dienst"]
+    dienst_id = _rss_service_id(variants)
 
     return {
+        "id": "",
         "melding": text,
         "tekstmelding": text,
         "tijd": alert_time,
         "datum": alert_date,
         "capcode": capcodes[0]["capcode"] if capcodes else "",
         "capcodes": capcodes,
-        "dienst": best["dienst"] or "RSS",
+        "dienstid": dienst_id,
+        "dienst": dienst or _DIENST_LABELS.get(dienst_id, "RSS"),
         "regio": best["regio"],
-        "prio": "1" if prio1 else "Unknown",
-        "prio1": "1" if prio1 else "0",
+        "prio": code,
+        "prio1": "1" if code in _PRIO1_CODES else "0",
         "latitude": best["latitude"],
         "longitude": best["longitude"],
         "source": "rss",
     }
+
+
+# --- alarmeringen.nl ------------------------------------------------------
+#
+# Een derde bron, voor als de andere twee wegvallen. De feed `all.rss` bevat
+# alleen spoedmeldingen (A1, P 1, Prio 1), zonder capcodes of coördinaten.
+# Plaats en regio staan in de link:
+#   /<provincie>/<regio>/<plaats>/<id>/<slug>
+#   /<provincie>/<plaats>/<id>/<slug>      (regio = provincie, bijv. utrecht)
+
+
+def _alarmeringen_location(link):
+    path = urllib.parse.urlparse(link).path.strip("/").split("/")
+    for index, segment in enumerate(path):
+        if segment.isdigit():
+            before = path[:index]
+            break
+    else:
+        return "", ""
+    if len(before) == 3:
+        return before[1], before[2]
+    if len(before) == 2:
+        return before[0], before[1]
+    return "", ""
+
+
+def _alarmeringen_service(title, description) -> str:
+    """Infer the service; leave it empty rather than guess wrong."""
+    text = f"{title} {description}".casefold()
+    lead = description.casefold()
+    if "lifeliner" in text:
+        return DIENSTID_LIFELINER
+    if lead.startswith("ambulance") or re.match(r"[ab]\s*[0-2]\b", title, re.IGNORECASE):
+        return DIENSTID_AMBULANCE
+    if lead.startswith("politie"):
+        return DIENSTID_POLITIE
+    if "kustwacht" in text or "knrm" in text:
+        return DIENSTID_KUSTWACHT
+    # "P 1 BDH-05 ..." is de brandweer; "Prio 1" kan politie of brandweer
+    # zijn en blijft dus onbekend.
+    if re.match(r"p\s*[1-5]\b", title, re.IGNORECASE):
+        return DIENSTID_BRANDWEER
+    return ""
+
+
+def _region_label(slug) -> str:
+    if not slug:
+        return ""
+    slug_key = _key(slug)
+    for region_id, keys in _REGION_KEYS.items():
+        if slug_key in keys:
+            return REGIONS[region_id][0]
+    return slug.replace("-", " ").title()
+
+
+def _place_label(slug, description) -> str:
+    """Prefer the spelling in the description ("'S-Gravendeel")."""
+    if not slug:
+        return ""
+    match = re.search(r"\bin (.+?)(?: voor |$)", description)
+    if match and _key(match[1]) == _key(slug):
+        return match[1].strip()
+    return slug.replace("-", " ").title()
+
+
+def _alarmeringen_alert(item):
+    title = _safe_text(item, "title")
+    description = _safe_text(item, "description")
+    region_slug, place_slug = _alarmeringen_location(_safe_text(item, "link"))
+    dienst_id = _alarmeringen_service(title, description)
+    code = priority_code(title)
+    alert_date, alert_time = _parse_rss_datetime(_safe_text(item, "pubDate"))
+    return {
+        "id": _safe_text(item, "guid"),
+        "melding": title,
+        "tekstmelding": description or title,
+        "dienstid": dienst_id,
+        "dienst": _DIENST_LABELS.get(dienst_id, ""),
+        "regio": _region_label(region_slug),
+        "plaats": _place_label(place_slug, description),
+        "capcode": "",
+        "capcodes": [],
+        "prio": code,
+        "prio1": "1" if code in _PRIO1_CODES else "0",
+        "datum": alert_date,
+        "tijd": alert_time,
+        "latitude": None,
+        "longitude": None,
+        "source": "alarmeringen",
+    }
+
+
+def _alarmeringen_incidents(content):
+    root = _parse_xml(content, "alarmeringen.nl")
+    return tuple(
+        (_alarmeringen_alert(item),) for item in root.findall(".//item")
+    )

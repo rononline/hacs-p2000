@@ -3,51 +3,65 @@
     "step": {
       "user": {
         "title": "Set up P2000",
-        "description": "Configure which P2000 emergency alerts you want to track. Location and capcode fields are comma-separated.",
+        "description": "Configure which P2000 alerts you want to track. All filters are optional and must all match.",
         "data": {
           "name": "Name",
           "icon": "Icon",
-          "gemeenten": "Municipalities",
           "woonplaatsen": "Cities / villages",
-          "capcodes": "Capcodes",
+          "gemeenten": "Municipalities",
           "regios": "Regions",
+          "radius": "Radius around home",
           "diensten": "Emergency services",
+          "capcodes": "Capcodes",
           "prio1": "Priority 1 only",
-          "lifeliners": "Lifeliners only"
+          "lifeliners": "Lifeliners only",
+          "kaart": "Show alerts on the map"
         },
         "data_description": {
-          "gemeenten": "Comma-separated, e.g. Amsterdam, Utrecht. The source has no municipalities: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well.",
-          "woonplaatsen": "Comma-separated, e.g. Amstelveen, Diemen",
-          "capcodes": "Comma-separated capcodes; leading zeros do not matter (0120115 = 120115)",
-          "regios": "Comma-separated. Part of the name is enough: 'Amsterdam' finds both Amsterdam-Amstelland (fire, ambulance) and Eenheid Amsterdam (police)."
+          "woonplaatsen": "E.g. Amstelveen. The name is compared with the alert's town and searched for in the alert text.",
+          "gemeenten": "The sources have no municipalities: the name is compared with the town and searched for in the alert text. For a municipality with several towns, list those towns as well.",
+          "regios": "Pick a safety region or police unit, or type part of a region name ('Amsterdam' finds both Amsterdam-Amstelland and the Amsterdam police unit).",
+          "radius": "Only alerts within this distance of your home location; 0 = off. Alerts without coordinates are then left out, and the backups often have none.",
+          "capcodes": "Digits only; leading zeros do not matter (0120115 = 120115).",
+          "kaart": "Recent alerts with coordinates as map entities (geo_location, source 'p2000')."
         }
       }
+    },
+    "error": {
+      "invalid_capcode": "A capcode consists of digits only."
     }
   },
   "options": {
     "abort": {
       "changes_applied": "Settings saved."
     },
+    "error": {
+      "invalid_capcode": "A capcode consists of digits only."
+    },
     "step": {
       "init": {
-        "title": "Update P2000",
-        "description": "Adjust filter settings. Location and capcode fields are comma-separated.",
+        "title": "Change P2000",
+        "description": "Change the filters. All filters are optional and must all match.",
         "data": {
           "name": "Name",
           "icon": "Icon",
-          "gemeenten": "Municipalities",
           "woonplaatsen": "Cities / villages",
-          "capcodes": "Capcodes",
+          "gemeenten": "Municipalities",
           "regios": "Regions",
+          "radius": "Radius around home",
           "diensten": "Emergency services",
+          "capcodes": "Capcodes",
           "prio1": "Priority 1 only",
-          "lifeliners": "Lifeliners only"
+          "lifeliners": "Lifeliners only",
+          "kaart": "Show alerts on the map"
         },
         "data_description": {
-          "gemeenten": "Comma-separated, e.g. Amsterdam, Utrecht. The source has no municipalities: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well.",
-          "woonplaatsen": "Comma-separated, e.g. Amstelveen, Diemen",
-          "capcodes": "Comma-separated capcodes; leading zeros do not matter (0120115 = 120115)",
-          "regios": "Comma-separated. Part of the name is enough: 'Amsterdam' finds both Amsterdam-Amstelland (fire, ambulance) and Eenheid Amsterdam (police)."
+          "woonplaatsen": "E.g. Amstelveen. The name is compared with the alert's town and searched for in the alert text.",
+          "gemeenten": "The sources have no municipalities: the name is compared with the town and searched for in the alert text. For a municipality with several towns, list those towns as well.",
+          "regios": "Pick a safety region or police unit, or type part of a region name ('Amsterdam' finds both Amsterdam-Amstelland and the Amsterdam police unit).",
+          "radius": "Only alerts within this distance of your home location; 0 = off. Alerts without coordinates are then left out, and the backups often have none.",
+          "capcodes": "Digits only; leading zeros do not matter (0120115 = 120115).",
+          "kaart": "Recent alerts with coordinates as map entities (geo_location, source 'p2000')."
         }
       }
     }

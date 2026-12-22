@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_NAME, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -24,6 +25,9 @@ from custom_components.p2000.api import (
     _rss_incidents,
 )
 from custom_components.p2000.const import DOMAIN
+from custom_components.p2000.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
 
 SENSOR = "sensor.p2000"
 EVENT = "event.p2000_melding"
@@ -243,7 +247,7 @@ async def test_options_change_reloads_with_new_filter_and_title(hass, source):
 
     flow = await hass.config_entries.options.async_init(config_entry.entry_id)
     result = await hass.config_entries.options.async_configure(
-        flow["flow_id"], {CONF_NAME: "Zeist", "woonplaatsen": "Zeist"}
+        flow["flow_id"], {CONF_NAME: "Zeist", "woonplaatsen": ["Zeist"]}
     )
     await hass.async_block_till_done(wait_background_tasks=True)
 
@@ -259,10 +263,110 @@ async def test_user_flow_creates_entry(hass, source):
         DOMAIN, context={"source": "user"}
     )
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {CONF_NAME: "Thuis", "woonplaatsen": "Utrecht"}
+        result["flow_id"], {CONF_NAME: "Thuis", "woonplaatsen": ["Utrecht"]}
     )
     await hass.async_block_till_done(wait_background_tasks=True)
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Thuis"
     assert hass.states.get("sensor.thuis") is not None
+
+
+async def test_capcodes_must_be_digits(hass, source):
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": "user"}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NAME: "Pieper", "capcodes": ["01201l5"]}
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"capcodes": "invalid_capcode"}
+
+
+async def test_older_comma_separated_options_open_as_lists(hass, source):
+    config_entry = entry(woonplaatsen="Utrecht, Zeist", regios="Amsterdam")
+    await setup(hass, config_entry)
+
+    flow = await hass.config_entries.options.async_init(config_entry.entry_id)
+    defaults = {
+        str(key): key.default() for key in flow["data_schema"].schema
+    }
+    assert defaults["woonplaatsen"] == ["Utrecht", "Zeist"]
+    assert defaults["regios"] == ["Amsterdam"]
+
+    await hass.config_entries.options.async_configure(
+        flow["flow_id"], {CONF_NAME: "P2000", "woonplaatsen": ["Utrecht"]}
+    )
+    assert config_entry.options["woonplaatsen"] == ["Utrecht"]
+    assert config_entry.options["capcodes"] == []
+
+
+async def test_radius_uses_the_home_location(hass, source):
+    hass.config.latitude, hass.config.longitude = 52.0907, 5.1214
+    source.result = primary_feed(
+        alert("2", "Ver weg", latitude=53.2, longitude=6.56),
+        alert("1", "Dichtbij", latitude=52.1, longitude=5.13),
+    )
+
+    await setup(hass, entry(radius=10))
+
+    state = hass.states.get(SENSOR)
+    assert state.state == "Dichtbij"
+    assert state.attributes["afstand_km"] == 1.2
+
+
+def recent(minutes=0):
+    return (dt_util.now() - timedelta(minutes=minutes)).isoformat()
+
+
+async def test_map_shows_recent_alerts_with_coordinates(hass, source, freezer):
+    hass.config.latitude, hass.config.longitude = 52.0907, 5.1214
+    source.result = primary_feed(
+        alert("3", "Zonder plek", tijd=recent()),
+        alert("2", "Brand Zeist", latitude=52.09, longitude=5.23, tijd=recent()),
+        alert("1", "Oud", latitude=52.1, longitude=5.13, tijd=recent(180)),
+    )
+
+    await setup(hass, entry(kaart=True))
+
+    states = hass.states.async_all("geo_location")
+    assert [state.name for state in states] == ["Brand Zeist"]
+    assert states[0].attributes["source"] == "p2000"
+    assert 7 < float(states[0].state) < 8
+
+    source.result = primary_feed(
+        alert("4", "Brand Bunnik", latitude=52.06, longitude=5.2, tijd=recent())
+    )
+    await tick(hass, freezer)
+
+    assert [state.name for state in hass.states.async_all("geo_location")] == [
+        "Brand Bunnik"
+    ]
+
+
+async def test_map_is_off_by_default(hass, source):
+    source.result = primary_feed(
+        alert("2", "Brand Zeist", latitude=52.09, longitude=5.23, tijd=recent())
+    )
+
+    await setup(hass, entry())
+
+    assert hass.states.async_all("geo_location") == []
+
+
+async def test_diagnostics_leave_out_the_home_location(hass, source):
+    hass.config.latitude, hass.config.longitude = 52.0907, 5.1214
+    source.result = primary_feed(
+        alert("1", "Brand Zeist", latitude=52.09, longitude=5.23)
+    )
+    config_entry = entry(woonplaatsen=["Zeist"])
+    await setup(hass, config_entry)
+
+    result = await async_get_config_entry_diagnostics(hass, config_entry)
+
+    assert result["filter"]["center"] == "**REDACTED**"
+    assert result["feed"]["match"]["afstand_km"] == "**REDACTED**"
+    assert result["feed"]["source"] == "primary"
+    assert result["coordinator"]["last_update_success"] is True
+    assert "52.09" not in str(result["filter"])

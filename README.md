@@ -8,9 +8,11 @@ Monitor Dutch P2000 emergency pager messages (fire, police, ambulance, coastguar
 
 - Real-time P2000 alerts as a sensor entity
 - An event entity that fires once for every new matching alert
-- Filter by municipality, city/village, capcode, region, and emergency service
+- Filter by distance from home, city/village, municipality, region, capcode and emergency service
 - Priority 1 only and lifeliner options
-- Automatic fallback to backup RSS feed if the primary API is unavailable
+- Optional: recent alerts on the Home Assistant map
+- Two backup sources if the primary API is unavailable
+- Diagnostics download for bug reports
 - Configurable via the Home Assistant UI — no YAML required
 
 ## Installation
@@ -36,15 +38,18 @@ Go to **Settings → Devices & Services → Add Integration** and search for **P
 |---|---|
 | Name | Sensor name (used as entity ID) |
 | Icon | MDI icon, e.g. `mdi:fire-truck` |
-| Municipalities | Comma-separated gemeente names, e.g. `Amsterdam, Utrecht`. The source has no municipality field: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well |
-| Cities / villages | Comma-separated woonplaatsen, e.g. `Amstelveen, Diemen` |
-| Capcodes | Comma-separated capcodes to monitor; leading zeros do not matter (`0120115` = `120115`) |
-| Regions | Comma-separated regio names. Part of the name is enough: `Amsterdam` matches both `Amsterdam-Amstelland` (fire, ambulance) and `Eenheid Amsterdam` (police) |
+| Cities / villages | One or more woonplaatsen, e.g. `Amstelveen`. Compared with the alert's town (ignoring case and punctuation, so `'s-Gravendeel` = `S Gravendeel`) and searched for in the alert text |
+| Municipalities | One or more gemeenten. The sources have no municipality field: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well |
+| Regions | Pick safety regions or police units from the list, or type part of a region name: `Amsterdam` matches both `Amsterdam-Amstelland` (fire, ambulance) and the Amsterdam police unit |
+| Radius around home | Only alerts within this many km of your home location; `0` = off. Alerts without coordinates are left out, and the backup sources often have none |
 | Emergency services | Select one or more: Politie, Brandweer, Ambulance, Kustwacht |
-| Priority 1 only | Only show prio 1 alerts |
+| Capcodes | One or more capcodes (digits only); leading zeros do not matter (`0120115` = `120115`) |
+| Priority 1 only | Only A1 / P 1 alerts |
 | Lifeliners | Show lifeliners only (excludes all other services) |
+| Show alerts on the map | Recent alerts with coordinates as map entities, see below |
 
-All filter fields are optional. Leaving them empty returns all messages from the primary feed.
+All filter fields are optional, and all filters you fill in must match.
+Leaving them empty returns all alerts.
 
 You can update the filters at any time via **Settings → Devices & Services → P2000 → Configure**.
 
@@ -62,13 +67,18 @@ known state during temporary source outages. The following attributes are availa
 | `capcodes` | All capcodes associated with the alert |
 | `dienst` | Emergency service (Brandweer, Ambulance, etc.) |
 | `regio` | Emergency service region |
-| `prio` | `1` for priority 1, otherwise `Unknown` |
+| `prio` | Priority code from the pager text: `A1`, `A2`, `B1`, `B2`, `P1` … `P5`, or empty when unknown |
+| `prio1` | `1` for priority 1 (A1, P 1), otherwise `0` |
+| `afstand_km` | Distance from your home location in km (if the alert has coordinates) |
 | `latitude` | Numeric latitude (if available) |
 | `longitude` | Numeric longitude (if available) |
-| `source` | Data source: `primary` or `rss` |
+| `source` | Data source: `primary`, `rss` or `alarmeringen` |
 
-The core attributes above use the same format for both data sources. The
-primary API may provide additional source-specific attributes.
+The attributes above use the same format for every data source. The primary
+API may provide additional source-specific attributes.
+
+> **Changed in 1.4.0:** `prio` used to be `1` or `Unknown`. Use `prio1` for
+> a priority 1 check, or `prio` for the exact code.
 
 ## Event entity
 
@@ -111,10 +121,30 @@ automation:
 The `capcodes`, `capstring` and `details` attributes are not stored in the
 recorder database, to keep it small; they are available in automations.
 
+## Map
+
+With **Show alerts on the map** on, every recent matching alert (at most 20,
+from the last two hours) that has coordinates becomes a `geo_location`
+entity. They appear on the default map and disappear when the alert leaves
+the feed. For a map card with only these alerts:
+
+```yaml
+type: map
+geo_location_sources:
+  - p2000
+```
+
 ## Data sources
 
 - **Primary**: [AlarmeringDroid API](https://beta.alarmeringdroid.nl)
 - **Backup**: RSS feed via brandweer-berkel-enschot.nl
+- **Second backup**: [alarmeringen.nl](https://alarmeringen.nl). Only urgent
+  alerts (A1, P 1), without capcodes or coordinates; the service is inferred
+  from the text and left empty when unclear
+
+After a failure of the primary API, the backups are used for five minutes
+before the primary API is tried again, so a slow outage does not delay every
+update by 20 seconds.
 
 All config entries share one fetch every 30 seconds; only entries with
 capcodes get their own, because the primary API applies that filter
