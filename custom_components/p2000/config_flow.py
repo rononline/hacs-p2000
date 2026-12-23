@@ -50,15 +50,20 @@ _REGIO_OPTIONS = [
 _LIST_FIELDS = (CONF_GEMEENTEN, CONF_WOONPLAATSEN, CONF_CAPCODES, CONF_REGIOS)
 
 
-def _schema(defaults: dict) -> vol.Schema:
+def _schema(defaults: dict, *, with_name: bool) -> vol.Schema:
     def default(key, fallback):
         value = defaults.get(key, fallback)
         return split_values(value) if key in _LIST_FIELDS else value
 
     multiple_text = TextSelector(TextSelectorConfig(multiple=True))
+    name = (
+        {vol.Required(CONF_NAME, default=default(CONF_NAME, DEFAULT_NAME)): TextSelector()}
+        if with_name
+        else {}
+    )
     return vol.Schema(
         {
-            vol.Required(CONF_NAME, default=default(CONF_NAME, DEFAULT_NAME)): TextSelector(),
+            **name,
             vol.Optional(CONF_ICON, default=default(CONF_ICON, DEFAULT_ICON)): IconSelector(),
             vol.Optional(CONF_WOONPLAATSEN, default=default(CONF_WOONPLAATSEN, [])): multiple_text,
             vol.Optional(CONF_GEMEENTEN, default=default(CONF_GEMEENTEN, [])): multiple_text,
@@ -118,7 +123,7 @@ class P2000FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=_schema(user_input or {}),
+            data_schema=_schema(user_input or {}, with_name=True),
             errors=errors,
         )
 
@@ -129,23 +134,18 @@ class P2000FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class P2000OptionsFlow(config_entries.OptionsFlow):
+    """Change the filters. The name is the entry's title: rename the entry."""
+
     async def async_step_init(self, user_input=None):
         errors = {}
         if user_input is not None:
             options, errors = _clean(user_input)
             if not errors:
-                # Bewust niet `async_create_entry(data=options)`: dan kan de
-                # titel niet mee veranderen, en een losse titelwijziging erna
-                # zou de update-listener een tweede keer laten herladen. Eén
-                # update met titel en opties samen geeft precies één reload.
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    title=options.get(CONF_NAME, self.config_entry.title),
-                    options=options,
-                )
-                return self.async_abort(reason="changes_applied")
+                return self.async_create_entry(data=options)
 
         current = user_input or {**self.config_entry.data, **self.config_entry.options}
         return self.async_show_form(
-            step_id="init", data_schema=_schema(current), errors=errors
+            step_id="init",
+            data_schema=_schema(current, with_name=False),
+            errors=errors,
         )

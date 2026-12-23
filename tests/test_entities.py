@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_NAME, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -236,7 +237,7 @@ async def test_event_does_not_repeat_an_alert_when_the_source_switches(
     assert hass.states.get(EVENT).attributes["source"] == "rss"
 
 
-async def test_options_change_reloads_with_new_filter_and_title(hass, source):
+async def test_options_change_reloads_with_new_filter(hass, source):
     source.result = primary_feed(
         alert("2", "Brand Zeist", plaats="Zeist"),
         alert("1", "Brand Utrecht"),
@@ -246,16 +247,49 @@ async def test_options_change_reloads_with_new_filter_and_title(hass, source):
     assert hass.states.get(SENSOR).state == "Brand Utrecht"
 
     flow = await hass.config_entries.options.async_init(config_entry.entry_id)
+    assert CONF_NAME not in {str(key) for key in flow["data_schema"].schema}
     result = await hass.config_entries.options.async_configure(
-        flow["flow_id"], {CONF_NAME: "Zeist", "woonplaatsen": ["Zeist"]}
+        flow["flow_id"], {"woonplaatsen": ["Zeist"]}
     )
     await hass.async_block_till_done(wait_background_tasks=True)
 
-    assert result["type"] is FlowResultType.ABORT
-    assert config_entry.title == "Zeist"
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert config_entry.options["woonplaatsen"] == ["Zeist"]
     assert hass.states.get(SENSOR).state == "Brand Zeist"
     # Herladen met een ander filter: de nieuwe match is geen nieuwe melding.
     assert hass.states.get(EVENT).state == STATE_UNKNOWN
+
+
+async def test_renaming_the_entry_renames_the_entities(hass, source):
+    config_entry = entry("P2000")
+    await setup(hass, config_entry)
+
+    hass.config_entries.async_update_entry(config_entry, title="Thuis")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    # Zelfde entity_id (unique_id), nieuwe naam.
+    assert hass.states.get(SENSOR).name == "Thuis"
+    assert hass.states.get(EVENT).name == "Thuis melding"
+
+
+async def test_repair_issue_after_an_hour_without_sources(hass, source, freezer):
+    issues = ir.async_get(hass)
+    source.result = P2000CommunicationError("alles plat")
+    await setup(hass, entry())
+
+    freezer.tick(timedelta(minutes=30))
+    await tick(hass, freezer)
+    assert issues.async_get_issue(DOMAIN, "sources_unavailable") is None
+
+    freezer.tick(timedelta(minutes=30))
+    await tick(hass, freezer)
+    issue = issues.async_get_issue(DOMAIN, "sources_unavailable")
+    assert issue is not None
+    assert issue.translation_placeholders["error"] == "alles plat"
+
+    source.result = primary_feed(alert("1", "Brand Utrecht"))
+    await tick(hass, freezer)
+    assert issues.async_get_issue(DOMAIN, "sources_unavailable") is None
 
 
 async def test_user_flow_creates_entry(hass, source):
@@ -296,7 +330,7 @@ async def test_older_comma_separated_options_open_as_lists(hass, source):
     assert defaults["regios"] == ["Amsterdam"]
 
     await hass.config_entries.options.async_configure(
-        flow["flow_id"], {CONF_NAME: "P2000", "woonplaatsen": ["Utrecht"]}
+        flow["flow_id"], {"woonplaatsen": ["Utrecht"]}
     )
     assert config_entry.options["woonplaatsen"] == ["Utrecht"]
     assert config_entry.options["capcodes"] == []

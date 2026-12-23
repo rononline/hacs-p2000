@@ -2,66 +2,62 @@
   "config": {
     "step": {
       "user": {
-        "title": "P2000 instellen",
-        "description": "Stel in welke P2000-meldingen je wilt volgen. Alle filters zijn optioneel en moeten allemaal kloppen.",
+        "title": "Set up P2000",
+        "description": "Configure which P2000 alerts you want to track. All filters are optional and must all match.",
         "data": {
-          "name": "Naam",
-          "icon": "Icoon",
-          "woonplaatsen": "Woonplaatsen",
-          "gemeenten": "Gemeenten",
-          "regios": "Regio's",
-          "radius": "Straal rond thuis",
-          "diensten": "Hulpdiensten",
+          "name": "Name",
+          "icon": "Icon",
+          "woonplaatsen": "Cities / villages",
+          "gemeenten": "Municipalities",
+          "regios": "Regions",
+          "radius": "Radius around home",
+          "diensten": "Emergency services",
           "capcodes": "Capcodes",
-          "prio1": "Alleen prio 1",
-          "lifeliners": "Alleen lifeliners",
-          "kaart": "Toon meldingen op de kaart"
+          "prio1": "Priority 1 only",
+          "lifeliners": "Lifeliners only",
+          "kaart": "Show alerts on the map"
         },
         "data_description": {
-          "woonplaatsen": "Bijv. Amstelveen. De plaatsnaam wordt vergeleken met de plaats van de melding en gezocht in de meldingstekst.",
-          "gemeenten": "De bronnen kennen geen gemeenten: de naam wordt vergeleken met de woonplaats en gezocht in de meldingstekst. Noem bij een gemeente met meerdere kernen ook die woonplaatsen.",
-          "regios": "Kies een veiligheidsregio of politie-eenheid, of typ zelf een deel van een regionaam ('Amsterdam' vindt zowel Amsterdam-Amstelland als de politie-eenheid Amsterdam).",
-          "radius": "Alleen meldingen binnen deze afstand van je thuislocatie; 0 = uit. Meldingen zonder coördinaten vallen dan af, en de backups hebben die vaak niet.",
-          "capcodes": "Alleen cijfers; voorloopnullen maken niet uit (0120115 = 120115).",
-          "kaart": "Recente meldingen met coördinaten als kaartentiteiten (geo_location, bron 'p2000')."
+          "woonplaatsen": "E.g. Amstelveen. The name is compared with the alert's town and searched for in the alert text.",
+          "gemeenten": "The sources have no municipalities: the name is compared with the town and searched for in the alert text. For a municipality with several towns, list those towns as well.",
+          "regios": "Pick a safety region or police unit, or type part of a region name ('Amsterdam' finds both Amsterdam-Amstelland and the Amsterdam police unit).",
+          "radius": "Only alerts within this distance of your home location; 0 = off. Alerts without coordinates are then left out, and the backups often have none.",
+          "capcodes": "Digits only; leading zeros do not matter (0120115 = 120115).",
+          "kaart": "Recent alerts with coordinates as map entities (geo_location, source 'p2000')."
         }
       }
     },
     "error": {
-      "invalid_capcode": "Een capcode bestaat alleen uit cijfers."
+      "invalid_capcode": "A capcode consists of digits only."
     }
   },
   "options": {
-    "abort": {
-      "changes_applied": "Instellingen opgeslagen."
-    },
     "error": {
-      "invalid_capcode": "Een capcode bestaat alleen uit cijfers."
+      "invalid_capcode": "A capcode consists of digits only."
     },
     "step": {
       "init": {
-        "title": "P2000 aanpassen",
-        "description": "Pas de filters aan. Alle filters zijn optioneel en moeten allemaal kloppen.",
+        "title": "Change P2000",
+        "description": "Change the filters. All filters are optional and must all match. To change the name, rename the entry (⋮ → Rename).",
         "data": {
-          "name": "Naam",
-          "icon": "Icoon",
-          "woonplaatsen": "Woonplaatsen",
-          "gemeenten": "Gemeenten",
-          "regios": "Regio's",
-          "radius": "Straal rond thuis",
-          "diensten": "Hulpdiensten",
+          "icon": "Icon",
+          "woonplaatsen": "Cities / villages",
+          "gemeenten": "Municipalities",
+          "regios": "Regions",
+          "radius": "Radius around home",
+          "diensten": "Emergency services",
           "capcodes": "Capcodes",
-          "prio1": "Alleen prio 1",
-          "lifeliners": "Alleen lifeliners",
-          "kaart": "Toon meldingen op de kaart"
+          "prio1": "Priority 1 only",
+          "lifeliners": "Lifeliners only",
+          "kaart": "Show alerts on the map"
         },
         "data_description": {
-          "woonplaatsen": "Bijv. Amstelveen. De plaatsnaam wordt vergeleken met de plaats van de melding en gezocht in de meldingstekst.",
-          "gemeenten": "De bronnen kennen geen gemeenten: de naam wordt vergeleken met de woonplaats en gezocht in de meldingstekst. Noem bij een gemeente met meerdere kernen ook die woonplaatsen.",
-          "regios": "Kies een veiligheidsregio of politie-eenheid, of typ zelf een deel van een regionaam ('Amsterdam' vindt zowel Amsterdam-Amstelland als de politie-eenheid Amsterdam).",
-          "radius": "Alleen meldingen binnen deze afstand van je thuislocatie; 0 = uit. Meldingen zonder coördinaten vallen dan af, en de backups hebben die vaak niet.",
-          "capcodes": "Alleen cijfers; voorloopnullen maken niet uit (0120115 = 120115).",
-          "kaart": "Recente meldingen met coördinaten als kaartentiteiten (geo_location, bron 'p2000')."
+          "woonplaatsen": "E.g. Amstelveen. The name is compared with the alert's town and searched for in the alert text.",
+          "gemeenten": "The sources have no municipalities: the name is compared with the town and searched for in the alert text. For a municipality with several towns, list those towns as well.",
+          "regios": "Pick a safety region or police unit, or type part of a region name ('Amsterdam' finds both Amsterdam-Amstelland and the Amsterdam police unit).",
+          "radius": "Only alerts within this distance of your home location; 0 = off. Alerts without coordinates are then left out, and the backups often have none.",
+          "capcodes": "Digits only; leading zeros do not matter (0120115 = 120115).",
+          "kaart": "Recent alerts with coordinates as map entities (geo_location, source 'p2000')."
         }
       }
     }
@@ -72,11 +68,17 @@
         "state_attributes": {
           "event_type": {
             "state": {
-              "melding": "Melding"
+              "melding": "Alert"
             }
           }
         }
       }
+    }
+  },
+  "issues": {
+    "sources_unavailable": {
+      "title": "P2000 sources unreachable",
+      "description": "None of the P2000 sources (AlarmeringDroid, the backup RSS feed and alarmeringen.nl) has answered since {since}. The sensors keep their last alert until a source responds again; this message disappears by itself.\n\nLast error: {error}\n\nIs your internet connection working? If it is, the sources themselves are probably down; a bug report with the integration's diagnostics helps."
     }
   }
 }

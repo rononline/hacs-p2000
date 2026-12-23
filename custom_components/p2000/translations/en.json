@@ -32,18 +32,14 @@
     }
   },
   "options": {
-    "abort": {
-      "changes_applied": "Settings saved."
-    },
     "error": {
       "invalid_capcode": "A capcode consists of digits only."
     },
     "step": {
       "init": {
         "title": "Change P2000",
-        "description": "Change the filters. All filters are optional and must all match.",
+        "description": "Change the filters. All filters are optional and must all match. To change the name, rename the entry (⋮ → Rename).",
         "data": {
-          "name": "Name",
           "icon": "Icon",
           "woonplaatsen": "Cities / villages",
           "gemeenten": "Municipalities",
@@ -77,6 +73,12 @@
           }
         }
       }
+    }
+  },
+  "issues": {
+    "sources_unavailable": {
+      "title": "P2000 sources unreachable",
+      "description": "None of the P2000 sources (AlarmeringDroid, the backup RSS feed and alarmeringen.nl) has answered since {since}. The sensors keep their last alert until a source responds again; this message disappears by itself.\n\nLast error: {error}\n\nIs your internet connection working? If it is, the sources themselves are probably down; a bug report with the integration's diagnostics helps."
     }
   }
 }

@@ -31,11 +31,11 @@ async def async_setup_entry(
 
 
 class P2000AlertEvent(P2000Entity, EventEntity):
-    _attr_event_types = [EVENT_ALERT]
     _attr_translation_key = "alert"
 
     def __init__(self, entry: P2000ConfigEntry) -> None:
         super().__init__(entry)
+        self._attr_event_types = [EVENT_ALERT]
         self._attr_name = f"{self._base_name} melding"
         self._attr_unique_id = f"p2000_{entry.entry_id}_melding"
         self._seen: OrderedDict[str, None] = OrderedDict()

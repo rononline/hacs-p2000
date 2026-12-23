@@ -174,6 +174,49 @@ async def test_waiting_primary_is_still_tried_when_every_backup_fails():
     assert feed.source == "primary"
 
 
+async def test_backups_are_fetched_once_per_round_for_every_capcode_set():
+    clock = Clock()
+    session = FakeSession(
+        [
+            TimeoutError(),
+            FakeResponse(200, text=RSS_ONE),
+            # Tweede set capcodes, zelfde ronde: primair in de wacht, RSS
+            # uit de cache, dus geen verzoek.
+            FakeResponse(200, text=RSS_ONE),
+        ]
+    )
+    api = P2000Api(session, clock=clock)
+
+    assert (await api.fetch_feed(("120115",))).source == "rss"
+    assert (await api.fetch_feed(("1234567",))).source == "rss"
+    assert len(session.urls) == 2
+
+    clock.now += API.BACKUP_CACHE_TTL
+    assert (await api.fetch_feed(("120115",))).source == "rss"
+    assert len(session.urls) == 3
+
+
+async def test_a_failing_backup_is_not_retried_within_the_round():
+    clock = Clock()
+    session = FakeSession(
+        [
+            TimeoutError(),
+            TimeoutError(),
+            FakeResponse(200, text=ALARMERINGEN),
+            # Tweede set capcodes: de RSS-time-out van zojuist geldt nog.
+            FakeResponse(200, text=ALARMERINGEN),
+        ]
+    )
+    api = P2000Api(session, clock=clock)
+
+    await api.fetch_feed(("120115",))
+    feed = await api.fetch_feed(("1234567",))
+
+    assert feed.source == "alarmeringen"
+    assert session.urls.count(P2000Api.URL_BACKUP) == 1
+    assert len(session.urls) == 3
+
+
 async def test_alarmeringen_is_the_last_backup(caplog):
     session = FakeSession(
         [TimeoutError(), FakeResponse(500), FakeResponse(200, text=ALARMERINGEN)]

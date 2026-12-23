@@ -1,0 +1,41 @@
+name: Bug
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Dutch or English, both are fine.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: P2000 version
+      placeholder: "1.5.0"
+    validations:
+      required: true
+  - type: input
+    id: ha_version
+    attributes:
+      label: Home Assistant version
+      placeholder: "2026.12.1"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        Settings → Devices & Services → P2000 → ⋮ → Download diagnostics, and drag the file here.
+        Your home location is left out of it.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: Lines from Settings → System → Logs that mention p2000.
+      render: text

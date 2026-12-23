@@ -12,7 +12,9 @@ Monitor Dutch P2000 emergency pager messages (fire, police, ambulance, coastguar
 - Priority 1 only and lifeliner options
 - Optional: recent alerts on the Home Assistant map
 - Two backup sources if the primary API is unavailable
-- Diagnostics download for bug reports
+- Ready-made blueprint for a push notification on your phone
+- Diagnostics download for bug reports, and a repair notice when no source
+  has answered for an hour
 - Configurable via the Home Assistant UI — no YAML required
 
 ## Installation
@@ -36,7 +38,7 @@ Go to **Settings → Devices & Services → Add Integration** and search for **P
 
 | Field | Description |
 |---|---|
-| Name | Sensor name (used as entity ID) |
+| Name | Name of the entry and its entities (used for the entity IDs) |
 | Icon | MDI icon, e.g. `mdi:fire-truck` |
 | Cities / villages | One or more woonplaatsen, e.g. `Amstelveen`. Compared with the alert's town (ignoring case and punctuation, so `'s-Gravendeel` = `S Gravendeel`) and searched for in the alert text |
 | Municipalities | One or more gemeenten. The sources have no municipality field: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well |
@@ -52,6 +54,8 @@ All filter fields are optional, and all filters you fill in must match.
 Leaving them empty returns all alerts.
 
 You can update the filters at any time via **Settings → Devices & Services → P2000 → Configure**.
+To change the name, rename the entry there (**⋮ → Rename**): the entities get
+the new name, their entity IDs stay the same.
 
 ## Sensor attributes
 
@@ -99,7 +103,20 @@ The event does not fire for:
 Alerts that arrive while Home Assistant is restarting are therefore not
 reported afterwards.
 
+## Notification blueprint
+
+The quickest way to get an alert on your phone:
+
+[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Frononline%2Fhacs-p2000%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fp2000%2Fp2000_notify.yaml)
+
+Pick the event entity and your phone (with the Home Assistant app), and
+optionally *priority 1 only* and extra actions. The title shows the service,
+priority and town, e.g. `Brandweer P1 – Utrecht`; the message is the pager
+text. Which alerts come through is set in the integration's own filters.
+
 ## Example automation
+
+Or write your own:
 
 ```yaml
 automation:
@@ -109,10 +126,15 @@ automation:
         entity_id: event.p2000_melding
         not_from: unavailable
     conditions:
-      - condition: template
-        value_template: "{{ 'Brandweer' in trigger.to_state.attributes.dienst }}"
+      # At startup the entity gets its old state back; that is no new alert.
+      - "{{ trigger.from_state is not none }}"
+      - condition: state
+        entity_id: event.p2000_melding
+        attribute: dienst
+        state: Brandweer
     actions:
-      - action: notify.mobile_app
+      # Replace with your phone's action: notify.mobile_app_<device name>
+      - action: notify.mobile_app_my_phone
         data:
           title: "P2000 Brandweer"
           message: "{{ trigger.to_state.attributes.tekstmelding }}"
@@ -134,6 +156,37 @@ geo_location_sources:
   - p2000
 ```
 
+## Dashboard
+
+A card with the latest alert and a map of recent alerts (the map needs
+**Show alerts on the map**):
+
+```yaml
+type: vertical-stack
+cards:
+  - type: markdown
+    title: P2000
+    content: >-
+      {%- set s = 'sensor.p2000' -%}
+      **{{ [state_attr(s, 'dienst'), state_attr(s, 'prio')] | select | join(' ') }}**
+      · {{ state_attr(s, 'plaats') }}
+      {%- if state_attr(s, 'afstand_km') is not none %}
+      ({{ state_attr(s, 'afstand_km') }} km){% endif %}
+
+      {{ states(s) }}
+
+      <small>{{ as_timestamp(state_attr(s, 'tijd'), none)
+        | timestamp_custom('%d-%m %H:%M', default='') }}</small>
+  - type: map
+    geo_location_sources:
+      - p2000
+    hours_to_show: 2
+  - type: logbook
+    entities:
+      - event.p2000_melding
+    hours_to_show: 24
+```
+
 ## Data sources
 
 - **Primary**: [AlarmeringDroid API](https://beta.alarmeringdroid.nl)
@@ -147,8 +200,18 @@ before the primary API is tried again, so a slow outage does not delay every
 update by 20 seconds.
 
 All config entries share one fetch every 30 seconds; only entries with
-capcodes get their own, because the primary API applies that filter
-server-side.
+capcodes get their own from the primary API, because it applies that filter
+server-side. The backups have no such filter and are fetched once per round
+for everyone.
+
+If no source has answered for an hour, a notice appears under **Settings →
+Repairs**; it disappears by itself when a source is back.
+
+## Bugs and questions
+
+Please [open an issue](https://github.com/rononline/hacs-p2000/issues/new/choose).
+For a bug, attach the diagnostics: **Settings → Devices & Services → P2000 →
+⋮ → Download diagnostics**. Your home location is left out of it.
 
 ## Development
 

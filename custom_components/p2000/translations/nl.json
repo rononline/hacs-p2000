@@ -32,18 +32,14 @@
     }
   },
   "options": {
-    "abort": {
-      "changes_applied": "Instellingen opgeslagen."
-    },
     "error": {
       "invalid_capcode": "Een capcode bestaat alleen uit cijfers."
     },
     "step": {
       "init": {
         "title": "P2000 aanpassen",
-        "description": "Pas de filters aan. Alle filters zijn optioneel en moeten allemaal kloppen.",
+        "description": "Pas de filters aan. Alle filters zijn optioneel en moeten allemaal kloppen. De naam wijzig je met ⋮ → Naam wijzigen bij de entry.",
         "data": {
-          "name": "Naam",
           "icon": "Icoon",
           "woonplaatsen": "Woonplaatsen",
           "gemeenten": "Gemeenten",
@@ -77,6 +73,12 @@
           }
         }
       }
+    }
+  },
+  "issues": {
+    "sources_unavailable": {
+      "title": "P2000-bronnen onbereikbaar",
+      "description": "Geen van de P2000-bronnen (AlarmeringDroid, de backup-RSS en alarmeringen.nl) antwoordt sinds {since}. De sensoren houden hun laatste melding tot er weer een bron reageert; deze melding verdwijnt dan vanzelf.\n\nLaatste fout: {error}\n\nWerkt je internetverbinding? Dan liggen de bronnen zelf er waarschijnlijk uit; een issue met de diagnostics van de integratie helpt."
     }
   }
 }

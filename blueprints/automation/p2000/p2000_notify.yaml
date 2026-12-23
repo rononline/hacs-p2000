@@ -1,0 +1,75 @@
+blueprint:
+  name: P2000-melding naar je telefoon
+  description: >-
+    Stuurt een pushbericht naar de Home Assistant-app op je telefoon bij elke
+    nieuwe P2000-melding van een P2000-event-entiteit. Welke meldingen dat
+    zijn (plaats, straal, dienst …) stel je in bij de integratie zelf.
+  domain: automation
+  author: rononline
+  source_url: https://github.com/rononline/hacs-p2000/blob/main/blueprints/automation/p2000/p2000_notify.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    melding:
+      name: P2000-melding
+      description: De event-entiteit van de integratie, bijv. event.p2000_melding.
+      selector:
+        entity:
+          filter:
+            - integration: p2000
+              domain: event
+    telefoon:
+      name: Telefoon
+      description: Telefoon of tablet met de Home Assistant-app.
+      selector:
+        device:
+          filter:
+            - integration: mobile_app
+    alleen_prio1:
+      name: Alleen prio 1
+      description: Alleen A1- en P 1-meldingen doorsturen.
+      default: false
+      selector:
+        boolean:
+    extra_acties:
+      name: Extra acties
+      description: >-
+        Optioneel: wat er verder moet gebeuren, bijv. een lamp laten knipperen.
+        De melding staat in de variabelen `tekst`, `dienst`, `plaats` en `prio`.
+      default: []
+      selector:
+        action:
+
+mode: queued
+max: 10
+max_exceeded: silent
+
+triggers:
+  - trigger: state
+    entity_id: !input melding
+    not_from: unavailable
+
+conditions:
+  # Bij het opstarten krijgt de entiteit haar bewaarde toestand terug. Dat is
+  # een oude melding, geen nieuwe.
+  - "{{ trigger.from_state is not none }}"
+  - condition: state
+    entity_id: !input melding
+    attribute: prio1
+    state: "1"
+    enabled: !input alleen_prio1
+
+variables:
+  tekst: "{{ trigger.to_state.attributes.tekstmelding | default(trigger.to_state.attributes.melding, true) }}"
+  dienst: "{{ trigger.to_state.attributes.dienst | default('P2000', true) }}"
+  plaats: "{{ trigger.to_state.attributes.plaats | default('', true) }}"
+  prio: "{{ trigger.to_state.attributes.prio | default('', true) }}"
+
+actions:
+  - domain: mobile_app
+    type: notify
+    device_id: !input telefoon
+    title: "{{ dienst }}{{ ' ' ~ prio if prio }}{{ ' – ' ~ plaats if plaats }}"
+    message: "{{ tekst }}"
+  - choose: []
+    default: !input extra_acties

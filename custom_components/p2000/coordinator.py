@@ -8,22 +8,26 @@ en filtert iedere entry dat gedeelde resultaat zelf.
 `capcodes` is daarbij de uitzondering: dat filter werkt wél serverzijdig en
 levert een heel ander venster (tot een week terug, tegen de laatste minuten
 zonder filter). Entries met capcodes krijgen dus een coordinator per set
-capcodes.
+capcodes. Die delen wel één `P2000Api`: de backups (zonder serverzijdig
+filter) worden zo één keer per ronde opgehaald, en een storing van de
+primaire API zet ze allemaal tegelijk in de wacht.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
 from .api import P2000Api, P2000CommunicationError, P2000Feed, P2000Filter
 from .const import DOMAIN
@@ -34,6 +38,12 @@ _LOGGER = logging.getLogger(__name__)
 # primair plus de backups) schuift de volgende dus op in plaats van ermee te
 # botsen, zoals bij de oude polling per sensor.
 UPDATE_INTERVAL = timedelta(seconds=30)
+# Een storing van een paar minuten is normaal (de bronnen zijn hobbyprojecten
+# en een nieuwsfeed) en staat al in het log. Pas als geen enkele bron meer
+# antwoordt, en dat een uur lang, komt er een melding onder Reparaties.
+ISSUE_AFTER = timedelta(hours=1)
+ISSUE_SOURCES_UNAVAILABLE = "sources_unavailable"
+DATA_API = f"{DOMAIN}_api"
 
 
 class P2000Coordinator(DataUpdateCoordinator[P2000Feed]):
@@ -52,13 +62,48 @@ class P2000Coordinator(DataUpdateCoordinator[P2000Feed]):
         self.capcodes = capcodes
         self.entry_ids: set[str] = set()
         self.first_refresh: asyncio.Task | None = None
-        self.api = P2000Api(async_get_clientsession(hass))
+        self.api: P2000Api = hass.data.get(DATA_API) or hass.data.setdefault(
+            DATA_API, P2000Api(async_get_clientsession(hass))
+        )
+        self._failing_since: datetime | None = None
+        self.issue_raised = False
 
     async def _async_update_data(self) -> P2000Feed:
         try:
-            return await self.api.fetch_feed(self.capcodes)
+            feed = await self.api.fetch_feed(self.capcodes)
         except P2000CommunicationError as exc:
+            self._note_failure(str(exc))
             raise UpdateFailed(str(exc)) from exc
+        self._failing_since = None
+        if self.issue_raised:
+            self.clear_issue()
+        return feed
+
+    def _note_failure(self, error: str) -> None:
+        now = dt_util.utcnow()
+        if self._failing_since is None:
+            self._failing_since = now
+        elif not self.issue_raised and now - self._failing_since >= ISSUE_AFTER:
+            self.issue_raised = True
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                ISSUE_SOURCES_UNAVAILABLE,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_SOURCES_UNAVAILABLE,
+                translation_placeholders={
+                    "since": dt_util.as_local(self._failing_since).strftime(
+                        "%d-%m-%Y %H:%M"
+                    ),
+                    "error": error,
+                },
+            )
+
+    @callback
+    def clear_issue(self) -> None:
+        self.issue_raised = False
+        ir.async_delete_issue(self.hass, DOMAIN, ISSUE_SOURCES_UNAVAILABLE)
 
 
 @dataclass
@@ -107,4 +152,8 @@ async def async_release_coordinator(
         del coordinators[coordinator.capcodes]
     if coordinator.first_refresh is not None and not coordinator.first_refresh.done():
         coordinator.first_refresh.cancel()
+    if coordinator.issue_raised:
+        coordinator.clear_issue()
+    if not coordinators:
+        hass.data.pop(DATA_API, None)
     await coordinator.async_shutdown()

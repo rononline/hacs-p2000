@@ -6,6 +6,7 @@ entry filters that shared result on its own (`find_alerts`).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -121,6 +122,12 @@ _BACKUP_TIMEOUT = ClientTimeout(total=10)
 # Na een storing van de primaire API eerst een tijd de backups gebruiken. Zo
 # kost niet elke ronde opnieuw 20 s wachten voordat de backup aan bod komt.
 PRIMARY_RETRY_DELAY = 300
+# De backups kennen geen serverzijdig filter: voor elke coordinator is het
+# dezelfde feed. Binnen een ronde haalt dus maar één coordinator hem op, de
+# rest krijgt dat resultaat (ook een fout, anders wacht elke coordinator
+# opnieuw 10 s op dezelfde time-out). Korter dan het pollinginterval, zodat
+# elke ronde wel verse data ziet.
+BACKUP_CACHE_TTL = 20
 
 
 class P2000CommunicationError(Exception):
@@ -315,6 +322,8 @@ class P2000Api:
         self._primary_retry_at = 0.0
         self._failing: set[str] = set()
         self._broken_items_logged = False
+        self._backup_cache: dict[str, tuple[float, P2000Feed | Exception]] = {}
+        self._backup_locks: dict[str, asyncio.Lock] = {}
 
     def status(self) -> dict[str, Any]:
         """Describe the source state, for diagnostics."""
@@ -344,7 +353,7 @@ class P2000Api:
             ("alarmeringen.nl", self._fetch_alarmeringen),
         ):
             try:
-                feed = await fetch()
+                feed = await self._fetch_backup(name, fetch)
             except P2000CommunicationError as exc:
                 errors.append(str(exc))
                 if self._mark_failing(name):
@@ -362,6 +371,21 @@ class P2000Api:
                 return feed
 
         raise P2000CommunicationError("; ".join(errors))
+
+    async def _fetch_backup(self, name, fetch) -> P2000Feed:
+        """Fetch a backup feed once per round, however many ask for it."""
+        lock = self._backup_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            cached = self._backup_cache.get(name)
+            if cached is None or self._clock() - cached[0] >= BACKUP_CACHE_TTL:
+                try:
+                    result: P2000Feed | Exception = await fetch()
+                except P2000CommunicationError as exc:
+                    result = exc
+                cached = self._backup_cache[name] = (self._clock(), result)
+        if isinstance(cached[1], Exception):
+            raise P2000CommunicationError(str(cached[1]))
+        return cached[1]
 
     async def _try_primary(self, capcodes, errors) -> P2000Feed | None:
         try:
