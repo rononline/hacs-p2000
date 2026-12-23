@@ -223,3 +223,7 @@ uv venv -p 3.13 && uv pip install -r requirements_test.txt
 ## Credits
 
 Original integration by [@leeuwte](https://github.com/leeuwte).
+
+## License
+
+[MIT](LICENSE). The license covers this code only; the P2000 data comes from the sources above, under their own terms.
