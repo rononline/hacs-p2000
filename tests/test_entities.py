@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -201,23 +202,36 @@ async def test_outage_without_alert_is_unavailable(hass, source):
 async def test_event_fires_for_a_new_alert_with_the_same_text(
     hass, source, freezer
 ):
-    source.result = primary_feed(alert("1", "A2 Weesp"))
+    source.result = primary_feed(alert("1", "A2 Weesp", tijd=recent(30)))
     await setup(hass, entry())
 
-    source.result = primary_feed(alert("2", "A2 Weesp"), alert("1", "A2 Weesp"))
+    # Dezelfde tekst binnen tien minuten: een herhaalde oproep, geen nieuwe.
+    source.result = primary_feed(
+        alert("2", "A2 Weesp", tijd=recent(25)),
+        alert("1", "A2 Weesp", tijd=recent(30)),
+    )
+    await tick(hass, freezer)
+    assert hass.states.get(EVENT).state == STATE_UNKNOWN
+
+    # Later dezelfde tekst: wel een nieuwe melding.
+    source.result = primary_feed(
+        alert("3", "A2 Weesp", tijd=recent()),
+        alert("2", "A2 Weesp", tijd=recent(25)),
+        alert("1", "A2 Weesp", tijd=recent(30)),
+    )
     await tick(hass, freezer)
 
     event = hass.states.get(EVENT)
     assert event.state != STATE_UNKNOWN
     assert event.attributes["event_type"] == "melding"
-    assert event.attributes["id"] == "2"
+    assert event.attributes["id"] == "3"
     # De sensor ziet hier geen verandering: precies het gat dat het event dicht.
     assert hass.states.get(SENSOR).state == "A2 Weesp"
 
     # Valt de nieuwste weg en komt een eerder gezien bericht bovenaan, dan
     # is dat geen nieuwe melding.
     fired_at = event.state
-    source.result = primary_feed(alert("1", "A2 Weesp"))
+    source.result = primary_feed(alert("2", "A2 Weesp", tijd=recent(25)))
     await tick(hass, freezer)
     assert hass.states.get(EVENT).state == fired_at
 
@@ -404,3 +418,169 @@ async def test_diagnostics_leave_out_the_home_location(hass, source):
     assert result["feed"]["source"] == "primary"
     assert result["coordinator"]["last_update_success"] is True
     assert "52.09" not in str(result["filter"])
+
+
+# --- live stream, onthouden en testknop ----------------------------------------
+
+BUTTON = "button.p2000_testmelding"
+
+
+def stream(hass):
+    return hass.data["p2000_stream"]
+
+
+def push(hass, alert_id, text, minutes_ago=0, event="melding", **extra):
+    received = dt_util.utcnow() - timedelta(minutes=minutes_ago)
+    stream(hass).handle_event(
+        event,
+        json.dumps(
+            {
+                "id": alert_id,
+                "ontvangen": received.isoformat().replace("+00:00", "Z"),
+                "tekst": text,
+                "soort": "Brandweer",
+                "plaats": "Utrecht",
+                "gemeente": "Utrecht",
+                **extra,
+            }
+        ),
+    )
+
+
+async def test_stream_updates_at_once_and_polling_goes_on(hass, source, freezer):
+    source.result = primary_feed(alert("1", "Brand Utrecht", tijd=recent(20)))
+    await setup(hass, entry())
+    calls = len(source.calls)
+
+    push(hass, 100, "P 1 Brand Zeist")
+    await hass.async_block_till_done()
+
+    assert hass.states.get(SENSOR).state == "P 1 Brand Zeist"
+    assert hass.states.get(SENSOR).attributes["source"] == "vp2000"
+    assert hass.states.get(EVENT).attributes["id"] == "100"
+
+    # Berichten om de paar seconden houden het pollen niet tegen.
+    for second in range(0, 30, 5):
+        freezer.tick(timedelta(seconds=5))
+        push(hass, 200 + second, f"A2 Bunnik {second}")
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+    await tick(hass, freezer)
+    assert len(source.calls) > calls
+
+
+async def test_an_alert_from_stream_and_poll_fires_once(hass, source, freezer):
+    source.result = primary_feed()
+    await setup(hass, entry())
+    fired = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda event: event.data["entity_id"] == EVENT and fired.append(event),
+    )
+
+    push(hass, 100, "P 1 Brand Zeist")
+    await hass.async_block_till_done()
+    source.result = primary_feed(alert("9", "P 1 BRAND  Zeist", tijd=recent()))
+    await tick(hass, freezer)
+
+    assert len(fired) == 1
+
+
+async def test_late_stream_alert_is_history_not_an_event(hass, source):
+    await setup(hass, entry())
+
+    push(hass, 100, "P 1 Brand Zeist", event="melding_oud")
+    await hass.async_block_till_done()
+
+    assert hass.states.get(SENSOR).state == "P 1 Brand Zeist"
+    assert hass.states.get(EVENT).state == STATE_UNKNOWN
+
+
+async def test_poll_failure_while_the_stream_is_up(hass, source, freezer):
+    source.result = primary_feed(alert("1", "Brand Utrecht", tijd=recent(20)))
+    await setup(hass, entry())
+    stream(hass).connected = True
+
+    source.result = P2000CommunicationError("alles plat")
+    await tick(hass, freezer)
+    push(hass, 100, "P 1 Brand Zeist")
+    await hass.async_block_till_done()
+
+    assert hass.states.get(SENSOR).state == "P 1 Brand Zeist"
+    freezer.tick(timedelta(hours=2))
+    await tick(hass, freezer)
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "sources_unavailable") is None
+
+
+async def test_one_stream_for_all_entries(hass, source):
+    first, second = entry("Een"), entry("Twee", capcodes="0912345")
+    await setup(hass, first, second)
+    started = stream(hass).start
+
+    assert started.call_count == 1
+    await hass.config_entries.async_unload(first.entry_id)
+    assert "p2000_stream" in hass.data
+    await hass.config_entries.async_unload(second.entry_id)
+    assert "p2000_stream" not in hass.data
+
+
+async def test_seen_alerts_survive_a_reload(hass, source):
+    source.result = primary_feed(alert("1", "Brand Utrecht", tijd=recent(20)))
+    config_entry = entry()
+    await setup(hass, config_entry)
+    push(hass, 100, "P 1 Brand Zeist", minutes_ago=1)
+    await hass.async_block_till_done()
+    fired = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda event: event.data["entity_id"] == EVENT
+        and event.data["new_state"] is not None
+        and fired.append(event.data["new_state"].attributes.get("melding")),
+    )
+
+    # Tijdens de herstart: één nieuwe melding van net, één van een uur oud.
+    source.result = primary_feed(
+        alert("3", "A1 Bunnik", tijd=recent(2)),
+        alert("2", "A2 Houten", tijd=recent(60)),
+        alert("1", "Brand Utrecht", tijd=recent(20)),
+    )
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert "A1 Bunnik" in fired
+    assert "A2 Houten" not in fired
+    assert "Brand Utrecht" not in fired
+    # De stream-melding van voor de herstart staat nog in de buffer, maar is
+    # al gezien.
+    assert fired.count("P 1 Brand Zeist") <= 1  # alleen het terugzetten
+    assert hass.states.get(EVENT).attributes["melding"] == "A1 Bunnik"
+
+
+async def test_test_button_fires_a_test_event(hass, source):
+    await setup(hass, entry())
+
+    await hass.services.async_call(
+        "button", "press", {"entity_id": BUTTON}, blocking=True
+    )
+
+    event = hass.states.get(EVENT)
+    assert event.attributes["source"] == "test"
+    assert event.attributes["prio1"] == "1"
+
+
+async def test_a_fired_alert_does_not_fire_again_after_a_reload(hass, source, freezer):
+    source.result = primary_feed()
+    config_entry = entry()
+    await setup(hass, config_entry)
+    source.result = primary_feed(alert("3", "A1 Bunnik", tijd=recent(1)))
+    await tick(hass, freezer)
+    fired_at = hass.states.get(EVENT).state
+    assert hass.states.get(EVENT).attributes["melding"] == "A1 Bunnik"
+
+    freezer.tick(timedelta(seconds=10))
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    # Nog binnen de vijf minuten, maar al gezien (en bewaard): het event
+    # staat nog op het tijdstip van voor het herladen.
+    assert hass.states.get(EVENT).state == fired_at

@@ -11,6 +11,11 @@ zonder filter). Entries met capcodes krijgen dus een coordinator per set
 capcodes. Die delen wel één `P2000Api`: de backups (zonder serverzijdig
 filter) worden zo één keer per ronde opgehaald, en een storing van de
 primaire API zet ze allemaal tegelijk in de wacht.
+
+Daarnaast is er één live stream (V-P2000, zie stream.py). Elk bericht daaruit
+gaat meteen naar alle coordinators, die het naast hun laatst gepollde feed
+leggen. Het pollen loopt gewoon door: de stream komt van één ontvanger en
+mist soms een regio, de gepollde bron vult dat aan.
 """
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import P2000Api, P2000CommunicationError, P2000Feed, P2000Filter
 from .const import DOMAIN
+from .stream import P2000Stream
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,12 +50,15 @@ UPDATE_INTERVAL = timedelta(seconds=30)
 ISSUE_AFTER = timedelta(hours=1)
 ISSUE_SOURCES_UNAVAILABLE = "sources_unavailable"
 DATA_API = f"{DOMAIN}_api"
+DATA_STREAM = f"{DOMAIN}_stream"
 
 
 class P2000Coordinator(DataUpdateCoordinator[P2000Feed]):
     """Fetch one P2000 feed for all config entries that share it."""
 
-    def __init__(self, hass: HomeAssistant, capcodes: tuple[str, ...]) -> None:
+    def __init__(
+        self, hass: HomeAssistant, capcodes: tuple[str, ...], stream: P2000Stream
+    ) -> None:
         super().__init__(
             hass,
             _LOGGER,
@@ -67,17 +76,43 @@ class P2000Coordinator(DataUpdateCoordinator[P2000Feed]):
         )
         self._failing_since: datetime | None = None
         self.issue_raised = False
+        self.stream = stream
+        self._polled: P2000Feed | None = None
+        self.remove_stream_listener = stream.add_listener(self._stream_update)
+
+    def _feed(self) -> P2000Feed:
+        polled = self._polled
+        return P2000Feed(
+            polled.source if polled else "vp2000",
+            polled.incidents if polled else (),
+            live=self.stream.alerts(),
+        )
 
     async def _async_update_data(self) -> P2000Feed:
         try:
-            feed = await self.api.fetch_feed(self.capcodes)
+            self._polled = await self.api.fetch_feed(self.capcodes)
         except P2000CommunicationError as exc:
-            self._note_failure(str(exc))
-            raise UpdateFailed(str(exc)) from exc
+            if not self.stream.connected:
+                self._note_failure(str(exc))
+                raise UpdateFailed(str(exc)) from exc
+            # De stream werkt nog: daarop doorgaan, met de laatst gepollde
+            # meldingen als geschiedenis.
         self._failing_since = None
         if self.issue_raised:
             self.clear_issue()
-        return feed
+        return self._feed()
+
+    @callback
+    def _stream_update(self) -> None:
+        """A message from the stream: update the entities right away."""
+        if not self.last_update_success:
+            # Ook de foutstatus opheffen (dat verschuift eenmalig de timer).
+            self.async_set_updated_data(self._feed())
+            return
+        # Niet async_set_updated_data: die schuift de volgende ophaalronde
+        # op, en met een bericht om de paar seconden kwam die er nooit.
+        self.data = self._feed()
+        self.async_update_listeners()
 
     def _note_failure(self, error: str) -> None:
         now = dt_util.utcnow()
@@ -125,9 +160,17 @@ def async_acquire_coordinator(
     coordinators: dict[tuple[str, ...], P2000Coordinator] = hass.data.setdefault(
         DOMAIN, {}
     )
+    stream: P2000Stream | None = hass.data.get(DATA_STREAM)
+    if stream is None:
+        stream = hass.data[DATA_STREAM] = P2000Stream(
+            hass, async_get_clientsession(hass)
+        )
+        stream.start()
     coordinator = coordinators.get(capcodes)
     if coordinator is None:
-        coordinator = coordinators[capcodes] = P2000Coordinator(hass, capcodes)
+        coordinator = coordinators[capcodes] = P2000Coordinator(
+            hass, capcodes, stream
+        )
         # Niet afwachten: de primaire API kan 20 s nodig hebben, en de
         # sensoren hebben hun laatste waarde toch al terug. Het opzetten van
         # de integratie (en dus het opstarten van Home Assistant) hoeft daar
@@ -154,6 +197,9 @@ async def async_release_coordinator(
         coordinator.first_refresh.cancel()
     if coordinator.issue_raised:
         coordinator.clear_issue()
+    coordinator.remove_stream_listener()
     if not coordinators:
         hass.data.pop(DATA_API, None)
+        if (stream := hass.data.pop(DATA_STREAM, None)) is not None:
+            stream.stop()
     await coordinator.async_shutdown()

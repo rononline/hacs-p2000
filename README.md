@@ -6,12 +6,14 @@ Monitor Dutch P2000 emergency pager messages (fire, police, ambulance, coastguar
 
 ## Features
 
-- Real-time P2000 alerts as a sensor entity
-- An event entity that fires once for every new matching alert
+- Live P2000 alerts within seconds, from the V-P2000 stream, with polled
+  sources alongside it
+- An event entity that fires once for every new matching alert, also across
+  a restart, and a button to fire a test alert
 - Filter by distance from home, city/village, municipality, region, capcode and emergency service
 - Priority 1 only and lifeliner options
 - Optional: recent alerts on the Home Assistant map
-- Two backup sources if the primary API is unavailable
+- Three polled sources besides the stream, each a backup for the other
 - Ready-made blueprint for a push notification on your phone
 - Diagnostics download for bug reports, and a repair notice when no source
   has answered for an hour
@@ -41,7 +43,7 @@ Go to **Settings → Devices & Services → Add Integration** and search for **P
 | Name | Name of the entry and its entities (used for the entity IDs) |
 | Icon | MDI icon, e.g. `mdi:fire-truck` |
 | Cities / villages | One or more woonplaatsen, e.g. `Amstelveen`. Compared with the alert's town (ignoring case and punctuation, so `'s-Gravendeel` = `S Gravendeel`) and searched for in the alert text |
-| Municipalities | One or more gemeenten. The sources have no municipality field: the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well |
+| Municipalities | One or more gemeenten. Alerts from the live stream carry their municipality; for the other sources the name is compared with the town and searched for in the alert text, so for a municipality with several towns, list those towns as well |
 | Regions | Pick safety regions or police units from the list, or type part of a region name: `Amsterdam` matches both `Amsterdam-Amstelland` (fire, ambulance) and the Amsterdam police unit |
 | Radius around home | Only alerts within this many km of your home location; `0` = off. Alerts without coordinates are left out, and the backup sources often have none |
 | Emergency services | Select one or more: Politie, Brandweer, Ambulance, Kustwacht |
@@ -76,7 +78,12 @@ known state during temporary source outages. The following attributes are availa
 | `afstand_km` | Distance from your home location in km (if the alert has coordinates) |
 | `latitude` | Numeric latitude (if available) |
 | `longitude` | Numeric longitude (if available) |
-| `source` | Data source: `primary`, `rss` or `alarmeringen` |
+| `source` | Data source: `vp2000` (live stream), `primary`, `rss`, `alarmeringen`, or `test` for the test button |
+
+Alerts from the live stream also have `gemeente`, `straat`, `postcode`,
+`titel`, `spraak` (a text written for text-to-speech) and `geo`: whether the
+coordinates are of the address (`adres`), the street (`straat`) or only the
+town (`plaats`).
 
 The attributes above use the same format for every data source. The primary
 API may provide additional source-specific attributes.
@@ -92,16 +99,18 @@ attributes as the sensor. Use it to trigger automations: the sensor's state
 does not change when a new alert has exactly the same text as the previous
 one, but the event still fires.
 
-The event does not fire for:
+An alert counts as new when it has not been seen before, by its id and by
+its text: the same alert from another source (the stream and the primary API
+send the same text) fires once. The same text within ten minutes is the same
+alert, such as a repeated page; later it is a new one.
 
-- the first alert seen after a restart or after changing the filters (that is
-  usually an old alert);
-- the first alert after switching between the primary API and the RSS backup
-  (both describe the same alert differently, so it would fire twice);
-- an alert it has already fired for.
+What has fired is remembered across restarts. After a restart, a filter
+change or a switch of source, alerts up to five minutes old still fire, so an
+alert that came in while Home Assistant restarted is not lost, and older
+ones do not.
 
-Alerts that arrive while Home Assistant is restarting are therefore not
-reported afterwards.
+To try your automations, press the **test alert** button (e.g.
+`button.p2000_testmelding`): it fires an event with `source: test`.
 
 ## Notification blueprint
 
@@ -189,11 +198,20 @@ cards:
 
 ## Data sources
 
+- **Live stream**: [V-P2000](https://p2000.v-service.nl), which forwards
+  every alert its receiver picks up within seconds (Server-Sent Events). One
+  connection per Home Assistant
 - **Primary**: [AlarmeringDroid API](https://beta.alarmeringdroid.nl)
 - **Backup**: RSS feed via brandweer-berkel-enschot.nl
 - **Second backup**: [alarmeringen.nl](https://alarmeringen.nl). Only urgent
   alerts (A1, P 1), without capcodes or coordinates; the service is inferred
   from the text and left empty when unclear
+
+The stream and the polled sources run side by side: the stream is faster
+and has more detail, the polled source fills in what it lacks (not every
+stream alert has a region) or misses. The same alert from both comes once.
+If the stream is down, polling simply goes on; if polling fails while the
+stream is up, the integration carries on with the stream.
 
 After a failure of the primary API, the backups are used for five minutes
 before the primary API is tried again, so a slow outage does not delay every
@@ -223,6 +241,9 @@ uv venv -p 3.13 && uv pip install -r requirements_test.txt
 ## Credits
 
 Original integration by [@leeuwte](https://github.com/leeuwte).
+The live stream client and the rules for deduplicating and for alerts after
+a restart are based on [V-P2000](https://github.com/BigDaddy-NL/V-P2000) by
+BigDaddy-NL (MIT).
 
 ## License
 

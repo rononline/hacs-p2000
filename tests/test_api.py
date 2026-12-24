@@ -14,14 +14,17 @@ from custom_components.p2000.api import (
     P2000ResponseError,
     alert_fingerprint,
     find_alert,
+    find_alerts,
+    stream_alert,
 )
 
 
 class FakeResponse:
-    def __init__(self, status, data=None, text=None):
+    def __init__(self, status, data=None, text=None, headers=None):
         self.status = status
         self._data = data
         self._text = text
+        self.headers = headers or {}
 
     async def __aenter__(self):
         return self
@@ -43,10 +46,12 @@ class FakeSession:
         self._responses = iter(responses)
         self.urls = []
         self.timeouts = []
+        self.headers = []
 
-    def get(self, url=None, *args, timeout=None, **kwargs):
+    def get(self, url=None, *args, timeout=None, headers=None, **kwargs):
         self.urls.append(url)
         self.timeouts.append(timeout)
+        self.headers.append(headers or {})
         response = next(self._responses)
         if isinstance(response, BaseException):
             raise response
@@ -821,3 +826,193 @@ def test_alarmeringen_filters():
     assert [a["dienst"] for a in alarmeringen({"diensten": ["1"]})] == ["Politie"]
     # Geen capcodes in deze bron: een capcodefilter vindt er niets.
     assert alarmeringen({"capcodes": "120115"}) == []
+
+
+# --- Retry-After en User-Agent ------------------------------------------------
+
+
+async def test_requests_identify_the_integration():
+    session = FakeSession([FakeResponse(200, data={"meldingen": []})])
+
+    await P2000Api(session).fetch_feed()
+
+    assert "HomeAssistant-P2000" in session.headers[0]["User-Agent"]
+
+
+async def test_primary_honours_a_long_retry_after():
+    clock = Clock()
+    session = FakeSession(
+        [
+            FakeResponse(429, headers={"Retry-After": "900"}),
+            FakeResponse(200, text=RSS_ONE),
+        ]
+    )
+    api = P2000Api(session, clock=clock)
+
+    await api.fetch_feed()
+
+    assert api.status()["primary_retry_in"] == 900
+
+
+async def test_a_backup_asking_to_wait_is_left_alone_until_then():
+    clock = Clock()
+    session = FakeSession(
+        [
+            TimeoutError(),
+            FakeResponse(503, headers={"Retry-After": "120"}),
+            FakeResponse(200, text=ALARMERINGEN),
+            # Volgende ronde: de RSS wordt overgeslagen zonder verzoek.
+            FakeResponse(200, text=ALARMERINGEN),
+        ]
+    )
+    api = P2000Api(session, clock=clock)
+
+    await api.fetch_feed()
+    clock.now += 30
+    feed = await api.fetch_feed()
+
+    assert feed.source == "alarmeringen"
+    assert session.urls.count(P2000Api.URL_BACKUP) == 1
+
+
+# --- live stream ------------------------------------------------------------
+
+# Twee echte berichten uit de stream (24-12-2026), ingekort.
+STREAM_NIJMEGEN = {
+    "id": 114749,
+    "ontvangen": "2026-12-24T14:11:23.000Z",
+    "tekst": "A2 Ambu 08123 - Nijmegen Rit 397461",
+    "leesbaar": "",
+    "titel": "Ambu 08123 - Nijmegen",
+    "spraak": "A2, gepaste spoed. Ambu 08123 - Nijmegen.",
+    "prio": "A2",
+    "dienst": "",
+    "soort": "Ambulance",
+    "regio": "",
+    "straat": "",
+    "plaats": "Nijmegen",
+    "gemeente": "Nijmegen",
+    "postcode": "",
+    "lat": 51.83482,
+    "lon": 5.83321,
+    "geo": "plaats",
+    "verminkt": False,
+    "capcodes": [
+        {"code": "0923100", "omschrijving": "Monitorcode Ambulancepost"},
+        {"code": "0923123", "omschrijving": "Ambulance Nijmegen"},
+    ],
+}
+STREAM_DEN_HAAG = {
+    "id": 114748,
+    "ontvangen": "2026-12-24T14:11:19.000Z",
+    "tekst": "A2 Vaillantlaan SGRAVH : 15113",
+    "prio": "A2",
+    "soort": "Ambulance",
+    "plaats": "",
+    "gemeente": "",
+    "lat": None,
+    "lon": None,
+    "capcodes": [{"code": "1520013", "omschrijving": "Ambulance 15-113"}],
+}
+
+
+def test_stream_message_becomes_an_alert():
+    alert = stream_alert(STREAM_NIJMEGEN)
+
+    assert alert["id"] == "114749"
+    assert alert["source"] == "vp2000"
+    assert alert["melding"] == alert["tekstmelding"] == STREAM_NIJMEGEN["tekst"]
+    assert alert["dienstid"] == "3"
+    assert alert["dienst"] == "Ambulance"
+    assert alert["prio"] == "A2"
+    assert alert["prio1"] == "0"
+    assert alert["gemeente"] == "Nijmegen"
+    assert alert["geo"] == "plaats"
+    assert (alert["latitude"], alert["longitude"]) == (51.83482, 5.83321)
+    assert alert["capcode"] == "0923100"
+    # In de Nederlandse tijd, net als de andere bronnen.
+    assert alert["tijd"] == "2026-12-24T15:11:23+01:00"
+    assert alert["datum"] == "2026-12-24"
+    assert "laat" not in alert
+    assert stream_alert(STREAM_NIJMEGEN, late=True)["laat"] is True
+
+
+def test_stream_alerts_without_position_or_place():
+    alert = stream_alert(STREAM_DEN_HAAG)
+
+    assert alert["latitude"] is None
+    assert alert["plaats"] == ""
+
+
+def test_municipality_filter_uses_the_stream_field():
+    feed = P2000Feed(
+        "primary",
+        (),
+        live=(stream_alert({**STREAM_NIJMEGEN, "plaats": "Lent"}),),
+    )
+
+    assert find_alert(feed, P2000Filter.from_config({"gemeenten": "Nijmegen"}))
+
+
+def polled(*alerts):
+    return tuple((alert,) for alert in alerts)
+
+
+def primary_alert(alert_id, text, tijd, **extra):
+    return {
+        **stream_alert({"id": alert_id, "tekst": text, "soort": "Ambulance"}),
+        "id": alert_id,
+        "tijd": tijd,
+        "source": "primary",
+        **extra,
+    }
+
+
+def test_the_same_alert_from_stream_and_poll_comes_once():
+    live = stream_alert(STREAM_NIJMEGEN)
+    feed = P2000Feed(
+        "primary",
+        polled(
+            primary_alert("9", STREAM_NIJMEGEN["tekst"], "2026-12-24T15:11:00+01:00"),
+            primary_alert("8", "A1 Utrecht 211782", "2026-12-24T15:05:00+01:00"),
+        ),
+        live=(live,),
+    )
+
+    alerts = list(find_alerts(feed, P2000Filter()))
+
+    assert [alert["source"] for alert in alerts] == ["vp2000", "primary"]
+    assert alerts[1]["melding"] == "A1 Utrecht 211782"
+
+
+def test_poll_counts_when_the_stream_version_does_not_match():
+    # De stream kent hier geen regio; de gepollde versie wel.
+    feed = P2000Feed(
+        "primary",
+        polled(
+            primary_alert(
+                "9",
+                STREAM_NIJMEGEN["tekst"],
+                "2026-12-24T15:11:00+01:00",
+                regio="Gelderland-Zuid",
+            )
+        ),
+        live=(stream_alert(STREAM_NIJMEGEN),),
+    )
+
+    alert = find_alert(feed, P2000Filter.from_config({"regios": ["gelderland-zuid"]}))
+
+    assert alert["source"] == "primary"
+
+
+def test_same_text_an_hour_apart_is_two_alerts():
+    feed = P2000Feed(
+        "primary",
+        polled(
+            primary_alert("2", "P 2 Brandmelding OMS", "2026-12-24T16:00:00+01:00"),
+            primary_alert("1", "P 2 Brandmelding OMS", "2026-12-24T15:00:00+01:00"),
+        ),
+        live=(),
+    )
+
+    assert len(list(find_alerts(feed, P2000Filter()))) == 2

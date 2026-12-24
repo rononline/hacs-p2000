@@ -17,7 +17,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -122,6 +122,11 @@ _BACKUP_TIMEOUT = ClientTimeout(total=10)
 # Na een storing van de primaire API eerst een tijd de backups gebruiken. Zo
 # kost niet elke ronde opnieuw 20 s wachten voordat de backup aan bod komt.
 PRIMARY_RETRY_DELAY = 300
+# Vraagt een bron met 429 of 503 om langer te wachten (Retry-After), dan
+# houden we ons daaraan, tot dit maximum.
+MAX_RETRY_AFTER = 3600
+# Herkenbaar voor de beheerders van de bronnen, zonder iets over de gebruiker.
+HEADERS = {"User-Agent": "HomeAssistant-P2000 (+https://github.com/rononline/hacs-p2000)"}
 # De backups kennen geen serverzijdig filter: voor elke coordinator is het
 # dezelfde feed. Binnen een ronde haalt dus maar één coordinator hem op, de
 # rest krijgt dat resultaat (ook een fout, anders wacht elke coordinator
@@ -136,6 +141,18 @@ class P2000CommunicationError(Exception):
 
 class P2000ResponseError(ValueError):
     """Raised when a P2000 data source returns an invalid response."""
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_after(response) -> float | None:
+    """Seconds a 429/503 response asks us to wait, if it says so."""
+    if response.status not in (429, 503):
+        return None
+    value = str(response.headers.get("Retry-After", "")).strip()
+    return min(float(value), MAX_RETRY_AFTER) if value.isdigit() else None
 
 
 def _describe_exception(exc):
@@ -307,6 +324,10 @@ class P2000Feed:
 
     source: str
     incidents: tuple[tuple[dict, ...], ...]
+    # Meldingen uit de live stream van V-P2000, nieuwste eerst, al
+    # genormaliseerd. Ze komen naast de gepollde bron, niet ervoor in de
+    # plaats: zie `find_alerts`.
+    live: tuple[dict, ...] = ()
 
 
 class P2000Api:
@@ -324,6 +345,7 @@ class P2000Api:
         self._broken_items_logged = False
         self._backup_cache: dict[str, tuple[float, P2000Feed | Exception]] = {}
         self._backup_locks: dict[str, asyncio.Lock] = {}
+        self._backup_retry_at: dict[str, float] = {}
 
     def status(self) -> dict[str, Any]:
         """Describe the source state, for diagnostics."""
@@ -379,8 +401,14 @@ class P2000Api:
             cached = self._backup_cache.get(name)
             if cached is None or self._clock() - cached[0] >= BACKUP_CACHE_TTL:
                 try:
+                    if self._clock() < self._backup_retry_at.get(name, 0.0):
+                        raise P2000CommunicationError(
+                            f"{name}: wacht op verzoek van de bron (Retry-After)"
+                        )
                     result: P2000Feed | Exception = await fetch()
                 except P2000CommunicationError as exc:
+                    if getattr(exc, "retry_after", None):
+                        self._backup_retry_at[name] = self._clock() + exc.retry_after
                     result = exc
                 cached = self._backup_cache[name] = (self._clock(), result)
         if isinstance(cached[1], Exception):
@@ -392,7 +420,9 @@ class P2000Api:
             data = await self._fetch_primary(capcodes)
             incidents = self._primary_incidents(data)
         except Exception as exc:  # noqa: BLE001 - elke fout: terugvallen
-            self._primary_retry_at = self._clock() + PRIMARY_RETRY_DELAY
+            self._primary_retry_at = self._clock() + max(
+                PRIMARY_RETRY_DELAY, getattr(exc, "retry_after", None) or 0
+            )
             errors.append(f"primaire API: {_describe_exception(exc)}")
             if self._mark_failing("primary"):
                 _LOGGER.warning(
@@ -427,10 +457,12 @@ class P2000Api:
         url = self.URL_PRIMARY + urllib.parse.quote(json_str, safe="")
 
         async with self._session.get(
-            url, allow_redirects=False, timeout=_PRIMARY_TIMEOUT
+            url, allow_redirects=False, timeout=_PRIMARY_TIMEOUT, headers=HEADERS
         ) as response:
             if response.status != 200:
-                raise P2000ResponseError(f"HTTP-status {response.status}")
+                raise P2000ResponseError(
+                    f"HTTP-status {response.status}", _retry_after(response)
+                )
 
             try:
                 return await response.json(content_type=None)
@@ -473,12 +505,14 @@ class P2000Api:
     async def _get_text(self, name, url) -> str:
         try:
             async with self._session.get(
-                url, allow_redirects=True, timeout=_BACKUP_TIMEOUT
+                url, allow_redirects=True, timeout=_BACKUP_TIMEOUT, headers=HEADERS
             ) as response:
                 if response.status != 200:
-                    raise P2000CommunicationError(
+                    error = P2000CommunicationError(
                         f"{name}: HTTP-status {response.status}"
                     )
+                    error.retry_after = _retry_after(response)
+                    raise error
                 return await response.text()
         except P2000CommunicationError:
             raise
@@ -496,12 +530,67 @@ class P2000Api:
         return P2000Feed("alarmeringen", _alarmeringen_incidents(content))
 
 
+# Dezelfde tekst binnen dit venster is dezelfde melding, via een andere bron.
+# Daarbuiten is het een nieuwe melding die toevallig hetzelfde luidt (een
+# automatische brandmelding op hetzelfde adres, een uur later).
+SAME_ALERT_WINDOW = timedelta(minutes=10)
+_NO_TIME = datetime.min.replace(tzinfo=_LOCAL_TIMEZONE)
+
+
+def normalize_text(text) -> str:
+    """Compare pager texts from different sources: case and spacing aside."""
+    return " ".join(unicodedata.normalize("NFKC", str(text or "")).casefold().split())
+
+
+def alert_time(alert: Mapping[str, Any]) -> datetime | None:
+    try:
+        timestamp = datetime.fromisoformat(str(alert.get("tijd") or ""))
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
+def same_alert_time(earlier: datetime | None, later: datetime | None) -> bool:
+    """Whether two alerts with the same text are one and the same.
+
+    Zonder tijd valt dat niet te zeggen; dan liever één keer dan twee keer.
+    """
+    if earlier is None or later is None:
+        return True
+    return abs(earlier - later) <= SAME_ALERT_WINDOW
+
+
 def find_alerts(feed: P2000Feed, p2000_filter: P2000Filter) -> Iterator[dict]:
     """Yield every alert in `feed` that passes `p2000_filter`, newest first.
 
     Eén melding per incident: van een incident met meerdere regels wordt de
-    best passende gekozen.
+    best passende gekozen. De live stream en de gepollde bron hebben vaak
+    dezelfde melding; die komt één keer terug, de eerst ontvangen versie.
+    Past die versie niet (de stream kent niet altijd een regio), dan telt de
+    andere.
     """
+    alerts = [
+        _with_distance(dict(alert), p2000_filter)
+        for alert in feed.live
+        if _matches_alert_filter(alert, p2000_filter)
+    ]
+    alerts.extend(_polled_alerts(feed, p2000_filter))
+    if feed.live:
+        # Stabiel: bij gelijke tijd gaat de stream (die eerst staat) voor.
+        alerts.sort(key=lambda alert: alert_time(alert) or _NO_TIME, reverse=True)
+
+    yielded: dict[str, datetime | None] = {}
+    for alert in alerts:
+        key = normalize_text(alert.get("melding"))
+        timestamp = alert_time(alert)
+        if key in yielded and same_alert_time(yielded[key], timestamp):
+            continue
+        if key:
+            yielded[key] = timestamp
+        yield alert
+
+
+def _polled_alerts(feed: P2000Feed, p2000_filter: P2000Filter) -> Iterator[dict]:
     if feed.source == "rss":
         for variants in feed.incidents:
             if not _matches_rss_filter(variants, p2000_filter):
@@ -575,10 +664,10 @@ def _contains_term(text, term):
 def _matches_place(plaats, tekst, wanted_places):
     """Match on the alert's place, or on a place named in its text.
 
-    De bronnen kennen geen gemeenteveld; ook een ingevulde gemeente wordt
-    dus vergeleken met de woonplaats en met de meldingstekst.
+    Alleen de live stream kent een gemeenteveld; bij de andere bronnen wordt
+    een ingevulde gemeente vergeleken met de woonplaats en de meldingstekst.
     """
-    place_key = _key(plaats)
+    place_key = _key(plaats or "")
     return any(
         (place_key and place_key == _key(wanted)) or _contains_term(tekst, wanted)
         for wanted in wanted_places
@@ -595,8 +684,9 @@ def _matches_alert_filter(alert, p2000_filter: P2000Filter) -> bool:
     if p2000_filter.lifeliners and dienst_id != DIENSTID_LIFELINER:
         return False
 
-    if p2000_filter.places and not _matches_place(
-        alert["plaats"], alert["tekstmelding"], p2000_filter.places
+    if p2000_filter.places and not (
+        _matches_place(alert["plaats"], alert["tekstmelding"], p2000_filter.places)
+        or _matches_place(alert.get("gemeente"), "", p2000_filter.places)
     ):
         return False
 
@@ -1029,3 +1119,75 @@ def _alarmeringen_incidents(content):
     return tuple(
         (_alarmeringen_alert(item),) for item in root.findall(".//item")
     )
+
+
+# --- live stream van V-P2000 ------------------------------------------------
+#
+# p2000.v-service.nl stuurt elke melding die zijn ontvanger(s) opvangen
+# meteen door als Server-Sent Event (zie stream.py). Een bericht bevat al
+# gemeente, straat, coördinaten met hun precisie (`geo`), de prio en de soort
+# dienst. Idee en veldnamen uit V-P2000 van BigDaddy-NL (MIT).
+
+_SOORT_SERVICE_IDS = {
+    "politie": DIENSTID_POLITIE,
+    "brandweer": DIENSTID_BRANDWEER,
+    "ambulance": DIENSTID_AMBULANCE,
+    "knrm": DIENSTID_KUSTWACHT,
+    "kustwacht": DIENSTID_KUSTWACHT,
+    "lifeliner": DIENSTID_LIFELINER,
+}
+
+
+def stream_alert(message: Mapping[str, Any], *, late: bool = False) -> dict:
+    """Turn one V-P2000 stream message into a normalized alert.
+
+    `late` marks a message the server forwards afterwards ("melding_oud"):
+    history for the sensor and the map, but no new event.
+    """
+    text = str(message.get("tekst") or "")
+    soort = str(message.get("soort") or "")
+    service_id = _SOORT_SERVICE_IDS.get(soort.casefold(), "")
+    code = priority_code(message.get("prio"), text)
+    latitude, longitude = _position(message.get("lat"), message.get("lon"))
+    capcodes = [
+        {"capcode": str(entry.get("code") or ""), "omschrijving": entry.get("omschrijving") or None}
+        for entry in message.get("capcodes") or []
+        if isinstance(entry, Mapping) and _capcode_key(entry.get("code") or "")
+    ]
+    try:
+        received = datetime.fromisoformat(
+            str(message.get("ontvangen") or "")
+        )
+        alert_date, alert_time_ = _local_iso(received)
+    except ValueError:
+        alert_date, alert_time_ = "", ""
+
+    alert = {
+        "id": str(message.get("id") or ""),
+        "melding": text,
+        "tekstmelding": str(message.get("leesbaar") or "") or text,
+        "titel": str(message.get("titel") or ""),
+        "spraak": str(message.get("spraak") or ""),
+        "dienstid": service_id,
+        "dienst": _DIENST_LABELS.get(service_id) or soort or str(message.get("dienst") or ""),
+        "regio": str(message.get("regio") or ""),
+        "plaats": str(message.get("plaats") or ""),
+        "gemeente": str(message.get("gemeente") or ""),
+        "straat": str(message.get("straat") or ""),
+        "postcode": str(message.get("postcode") or ""),
+        "geo": str(message.get("geo") or ""),
+        "capcode": capcodes[0]["capcode"] if capcodes else "",
+        "capcodes": capcodes,
+        "prio": code,
+        "prio1": "1" if code in _PRIO1_CODES else "0",
+        "datum": alert_date,
+        "tijd": alert_time_,
+        "latitude": latitude,
+        "longitude": longitude,
+        "source": "vp2000",
+    }
+    if message.get("verminkt"):
+        alert["verminkt"] = True
+    if late:
+        alert["laat"] = True
+    return alert

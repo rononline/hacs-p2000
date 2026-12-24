@@ -40,10 +40,12 @@ async def async_get_config_entry_diagnostics(
                 ),
                 **coordinator.api.status(),
             },
+            "stream": coordinator.stream.status(),
             "feed": (
                 {
                     "source": feed.source,
                     "incidents": len(feed.incidents),
+                    "live": len(feed.live),
                     "match": find_alert(feed, p2000_filter),
                 }
                 if feed is not None

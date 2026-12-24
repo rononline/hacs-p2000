@@ -11,8 +11,9 @@ from .coordinator import (
     async_acquire_coordinator,
     async_release_coordinator,
 )
+from .event import seen_store
 
-PLATFORMS = [Platform.SENSOR, Platform.EVENT, Platform.GEO_LOCATION]
+PLATFORMS = [Platform.SENSOR, Platform.EVENT, Platform.BUTTON, Platform.GEO_LOCATION]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: P2000ConfigEntry) -> bool:
@@ -42,6 +43,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: P2000ConfigEntry) -> bo
             hass, entry.runtime_data.coordinator, entry.entry_id
         )
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: P2000ConfigEntry) -> None:
+    """Forget which alerts this entry has seen."""
+    await seen_store(hass, entry.entry_id).async_remove()
 
 
 async def _async_update_listener(
