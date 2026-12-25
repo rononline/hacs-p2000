@@ -12,6 +12,7 @@ V-P2000 door BigDaddy-NL (MIT).
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 from collections.abc import Callable
@@ -183,15 +184,17 @@ class P2000Stream:
         ):
             self._waiting[alert["id"]] = (
                 alert,
+                # Een @callback, geen lambda: anders draait HA hem in een
+                # executor-thread en schrijven de entiteiten buiten de loop.
                 async_call_later(
-                    self.hass, ENRICH_WAIT, lambda _now: self._release(alert["id"])
+                    self.hass, ENRICH_WAIT, functools.partial(self._release, alert["id"])
                 ),
             )
             return
         self._store(alert)
 
     @callback
-    def _release(self, alert_id: str) -> None:
+    def _release(self, alert_id: str, _now: datetime | None = None) -> None:
         """No enriched version came: the bare alert goes through after all."""
         waiting = self._waiting.pop(alert_id, None)
         if waiting is not None:

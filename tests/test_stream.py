@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import timedelta
 
 from homeassistant.util import dt as dt_util
@@ -112,7 +113,9 @@ async def test_buffer_drops_old_and_excess_alerts(hass):
 async def test_bare_alert_waits_for_its_enriched_version(hass, freezer):
     stream = P2000Stream(hass, None)
     updates = []
+    threads = []
     stream.add_listener(lambda: updates.append(len(stream.alerts())))
+    stream.add_listener(lambda: threads.append(threading.get_ident()))
 
     # Eerst kaal, een paar seconden later aangevuld: één melding, één update.
     stream.handle_event("melding", message(1, regio=""))
@@ -130,6 +133,8 @@ async def test_bare_alert_waits_for_its_enriched_version(hass, freezer):
     await hass.async_block_till_done()
     assert [alert["id"] for alert in stream.alerts()] == ["2", "1"]
     assert stream.alerts()[0]["tekstmelding"] == "A1 Zeist 1"
+    # Ook na het wachten in de event loop: entiteiten schrijven daar hun state.
+    assert set(threads) == {threading.get_ident()}
 
     # Een late melding wacht niet: die geeft toch geen event.
     stream.handle_event("melding_oud", message(3, regio=""))
