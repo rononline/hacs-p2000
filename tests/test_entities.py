@@ -441,6 +441,7 @@ def push(hass, alert_id, text, minutes_ago=0, event="melding", **extra):
                 "soort": "Brandweer",
                 "plaats": "Utrecht",
                 "gemeente": "Utrecht",
+                "regio": "Utrecht",
                 **extra,
             }
         ),

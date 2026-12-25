@@ -5,8 +5,9 @@ import json
 from datetime import timedelta
 
 from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.p2000.stream import BUFFER_SIZE, P2000Stream
+from custom_components.p2000.stream import BUFFER_SIZE, ENRICH_WAIT, P2000Stream
 
 
 class FakeContent:
@@ -35,6 +36,7 @@ def message(alert_id, text="A1 Utrecht 211782", minutes_ago=0, **extra):
             "tekst": text,
             "soort": "Ambulance",
             "prio": "A1",
+            "regio": "Utrecht",
             **extra,
         }
     )
@@ -105,3 +107,30 @@ async def test_buffer_drops_old_and_excess_alerts(hass):
         stream.handle_event("melding", message(alert_id))
     assert len(stream.alerts()) == BUFFER_SIZE
     assert stream.alerts()[0]["id"] == str(BUFFER_SIZE + 9)
+
+
+async def test_bare_alert_waits_for_its_enriched_version(hass, freezer):
+    stream = P2000Stream(hass, None)
+    updates = []
+    stream.add_listener(lambda: updates.append(len(stream.alerts())))
+
+    # Eerst kaal, een paar seconden later aangevuld: één melding, één update.
+    stream.handle_event("melding", message(1, regio=""))
+    assert stream.alerts() == ()
+    stream.handle_event(
+        "melding", message(1, leesbaar="Ambulance met spoed naar Utrecht")
+    )
+    assert updates == [1]
+    assert stream.alerts()[0]["tekstmelding"] == "Ambulance met spoed naar Utrecht"
+
+    # Komt er geen aanvulling, dan gaat de kale melding na het wachten door.
+    stream.handle_event("melding", message(2, "A1 Zeist 1", regio=""))
+    freezer.tick(timedelta(seconds=ENRICH_WAIT + 1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert [alert["id"] for alert in stream.alerts()] == ["2", "1"]
+    assert stream.alerts()[0]["tekstmelding"] == "A1 Zeist 1"
+
+    # Een late melding wacht niet: die geeft toch geen event.
+    stream.handle_event("melding_oud", message(3, regio=""))
+    assert stream.alerts()[0]["id"] == "3"

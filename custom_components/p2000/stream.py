@@ -19,7 +19,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import aiohttp
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .api import HEADERS, alert_time, stream_alert
@@ -34,6 +35,10 @@ MAX_EVENT_BYTES = 256 * 1024
 MAX_RECONNECT_DELAY = 60
 BUFFER_AGE = timedelta(hours=2)
 BUFFER_SIZE = 500
+# De server stuurt elke melding eerst kaal (alleen de pagertekst) en een paar
+# seconden later nog eens, aangevuld met leesbare tekst, regio en adres. De
+# kale versie wachten we zo lang af, anders springt de sensor twee keer om.
+ENRICH_WAIT = 15
 
 
 class P2000Stream:
@@ -44,6 +49,7 @@ class P2000Stream:
         self._session = session
         self._alerts: dict[str, dict] = {}  # id -> alert, oudste eerst
         self._snapshot: tuple[dict, ...] = ()
+        self._waiting: dict[str, tuple[dict, CALLBACK_TYPE]] = {}
         self._listeners: list[Callable[[], None]] = []
         self._task: asyncio.Task | None = None
         self.connected = False
@@ -62,6 +68,9 @@ class P2000Stream:
         if self._task is not None:
             self._task.cancel()
             self._task = None
+        for _alert, cancel in self._waiting.values():
+            cancel()
+        self._waiting.clear()
         self.connected = False
 
     @callback
@@ -163,6 +172,33 @@ class P2000Stream:
             return
 
         self.last_message = dt_util.utcnow()
+        waiting = self._waiting.pop(alert["id"], None)
+        if waiting is not None:
+            waiting[1]()  # de aanvulling is er: die gaat meteen door
+        elif (
+            event == "melding"
+            and alert["id"] not in self._alerts
+            and not message.get("leesbaar")
+            and not message.get("regio")
+        ):
+            self._waiting[alert["id"]] = (
+                alert,
+                async_call_later(
+                    self.hass, ENRICH_WAIT, lambda _now: self._release(alert["id"])
+                ),
+            )
+            return
+        self._store(alert)
+
+    @callback
+    def _release(self, alert_id: str) -> None:
+        """No enriched version came: the bare alert goes through after all."""
+        waiting = self._waiting.pop(alert_id, None)
+        if waiting is not None:
+            self._store(waiting[0])
+
+    @callback
+    def _store(self, alert: dict) -> None:
         previous = self._alerts.get(alert["id"])
         if previous is not None and not previous.get("laat"):
             # Een aangevulde melding (bijv. later een adres) is niet te laat.
